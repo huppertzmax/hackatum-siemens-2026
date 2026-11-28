@@ -1,0 +1,303 @@
+from copy import deepcopy
+import json
+import unittest
+from unittest.mock import patch
+
+from gateway import Gateway, Heartbeat, filtered_readings, json_response, open_gateway
+
+
+class PlantFixture:
+    def __init__(self):
+        self.tick = 0
+        self.version = 0
+        self.posts = []
+        self.ignored = set()
+        self.drop_ack = set()
+        self.fault_at = {}
+        self.targets = {}
+        self.power = lambda tick: (4.0, 4.0) if tick < 3 else (0.2, 0.2)
+        self.stale = set()
+        self.presence = 0.0
+        self.presence_at = {}
+        self.humidity = 45.0
+        self.temperature = 24.0
+        self.smoke = 0.0
+        self.gas_agent = 0.0
+        self.oxygen = 21.0
+        self.co2 = 500.0
+        self.fire = "none"
+        self.stored_temperature = 24.0
+        self.wetness = 0.0
+        self.details = {
+            f"rack1-{kind}": {"rack_id": 1, "actuator_type": kind, "commanded": 0,
+                              "effective": 0, "health": 1, "faulted": False}
+            for kind in ("alarm", "power_breaker", "sprinkler", "evac_light", "gas_pump", "door_lock", "hvac", "exhaust_fan")
+        }
+
+    def advance(self):
+        self.tick += 1
+        self.version += 1
+        self.presence = self.presence_at.get(self.tick, self.presence)
+        for name, (at, value) in self.targets.items():
+            if self.tick >= at:
+                self.details[name]["effective"] = value
+            if self.fault_at.get(name) == self.tick:
+                self.details[name].update(faulted=True, effective=0)
+
+    def exchange(self, request, **_):
+        if request.method == "POST":
+            name = request.target.split("/")[2]
+            value = json.loads(request.body)["value"]
+            self.posts.append((self.tick, name, value))
+            delay = 2 if name == "rack1-sprinkler" else 0
+            if name not in self.ignored:
+                self.details[name]["commanded"] = value
+                self.targets[name] = (self.tick + delay + 1, value)
+                self.version += 1
+            if name in self.drop_ack:
+                raise TimeoutError("response lost")
+            return json_response({"status": "applied", "name": name, "value": value,
+                                  "effective_value": 0, "pending_delay_steps": delay})
+        if request.target == "/capabilities":
+            return json_response({"racks": [1], "actuator_types": {state["actuator_type"]: {} for state in self.details.values()}})
+        if request.target == "/actuators":
+            return json_response({"details": self.details})
+        if request.target == "/simulation/state":
+            return json_response({"version": self.version, "fire_states": {"rack1": {"phase": self.fire}},
+                                  "physical_state": {"rack1": {"wetness": self.wetness,
+                                                               "stored_temperature": self.stored_temperature}}})
+        readings, quality = {}, {}
+        for position, power in zip(("top", "bottom"), self.power(self.tick), strict=True):
+            for kind, value in (("power", power), ("proximity", self.presence), ("humidity", self.humidity),
+                                ("temperature", self.temperature), ("smoke", self.smoke), ("gas_agent", self.gas_agent),
+                                ("oxygen", self.oxygen), ("co2", self.co2)):
+                name = f"rack1-{position}-{kind}"
+                readings[name] = value
+                good = (self.tick, name) not in self.stale
+                quality[name] = {"status": "good" if good else "stale",
+                                 "sample_tick": self.tick if good else self.tick - 1}
+        return json_response({"readings": readings, "quality": quality, "version": self.version,
+                              "timestamp": str(self.tick), "merkle_root": "upstream-merkle-root"})
+
+
+class VerificationTest(unittest.TestCase):
+    def setUp(self):
+        self.plant = PlantFixture()
+        self.gateway = Gateway(("controller", 6060), "test-token", 1, 2, 30, False)
+        self.heartbeat = self.gateway.heartbeat
+        self.heartbeat.wait_after = lambda *_: self.tick()
+        patcher = patch("gateway.send_to_datacenter", self.plant.exchange)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.heartbeat.collect()
+
+    def tick(self):
+        self.plant.advance()
+        self.heartbeat.collect()
+
+    def command(self, kind, value=1):
+        return json.loads(self.gateway.handle(
+            "POST", f"/actuator/rack1-{kind}/command", (("Authorization", "Bearer test-token"),),
+            json.dumps({"value": value}).encode(), datacenter=("controller", 6060), timeout=35,
+        ).body)
+
+    def test_independent_response_precedes_physical_verification(self):
+        self.assertEqual(self.command("alarm")["effective_value"], 0)
+        self.assertEqual(self.plant.tick, 0)
+        job = self.gateway.pending["rack1-alarm"]
+        self.assertIsNone(self.gateway.advance(job, self.heartbeat.current()))
+        self.tick()
+        self.assertTrue(self.gateway.advance(job, self.heartbeat.current()))
+
+    def test_new_setpoint_replaces_pending_action_even_before_next_poll(self):
+        self.command("alarm")
+        self.command("alarm", 0)
+        self.assertEqual([value for _, _, value in self.plant.posts], [1, 0])
+        self.assertEqual(self.gateway.pending["rack1-alarm"].command.value, 0)
+
+    def test_sprinkler_waits_for_breaker_two_valid_low_readings_and_own_effect(self):
+        self.plant.power = lambda tick: (0.2, 0.5) if tick == 3 else ((4.0, 4.0) if tick < 3 else (0.2, 0.2))
+        self.plant.stale.add((4, "rack1-top-power"))
+        response = self.command("sprinkler")
+        self.assertEqual(self.plant.posts, [(0, "rack1-power_breaker", 1), (6, "rack1-sprinkler", 1)])
+        self.assertEqual(self.plant.tick, 9)
+        self.assertTrue(response["verified"])
+        self.assertEqual(response["effective_value"], 1)
+
+    def test_failed_breaker_is_requeued_twice_and_water_never_sent(self):
+        self.plant.ignored.add("rack1-power_breaker")
+        response = self.command("sprinkler")
+        self.assertEqual(response["status"], "blocked")
+        self.assertEqual(self.plant.posts, [(0, "rack1-power_breaker", 1), (2, "rack1-power_breaker", 1),
+                                            (4, "rack1-power_breaker", 1)])
+
+    def test_sprinkler_adopts_an_in_flight_breaker_command(self):
+        self.assertEqual(self.command("power_breaker")["status"], "applied")
+        self.assertTrue(self.command("sprinkler")["verified"])
+        self.assertEqual([name for _, name, _ in self.plant.posts], ["rack1-power_breaker", "rack1-sprinkler"])
+
+    def test_lost_breaker_ack_is_reconciled_before_any_resend(self):
+        self.plant.drop_ack.add("rack1-power_breaker")
+        self.assertTrue(self.command("sprinkler")["verified"])
+        self.assertEqual([name for _, name, _ in self.plant.posts], ["rack1-power_breaker", "rack1-sprinkler"])
+
+    def test_occupied_rack_requires_working_light_before_automatic_cut(self):
+        self.plant.presence = 1
+        self.heartbeat.collect()
+        self.assertTrue(self.command("sprinkler")["verified"])
+        self.assertEqual(self.plant.posts[:2], [(0, "rack1-evac_light", 1), (1, "rack1-power_breaker", 1)])
+
+    def test_occupied_rack_does_not_cut_power_when_light_fails(self):
+        self.plant.presence = 1
+        self.plant.ignored.add("rack1-evac_light")
+        self.heartbeat.collect()
+        self.assertEqual(self.command("power_breaker")["status"], "blocked")
+        self.assertEqual({name for _, name, _ in self.plant.posts}, {"rack1-evac_light"})
+
+    def test_breaker_fault_during_sprinkler_ramp_requests_shutdown(self):
+        self.plant.fault_at["rack1-power_breaker"] = 5
+        result = self.command("sprinkler")
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("power isolation was lost", result["reason"])
+        self.assertEqual(self.plant.posts[-1], (5, "rack1-sprinkler", 0))
+
+    def test_cached_breaker_on_cannot_hide_pending_restore(self):
+        self.plant.details["rack1-power_breaker"].update(commanded=1, effective=1)
+        self.plant.power = lambda _: (0.2, 0.2)
+        self.tick()
+        self.tick()
+        self.command("power_breaker", 0)
+        self.assertTrue(self.command("sprinkler")["verified"])
+        self.assertEqual(self.plant.posts, [(2, "rack1-power_breaker", 0), (2, "rack1-power_breaker", 1),
+                                            (4, "rack1-sprinkler", 1)])
+
+    def test_no_power_restore_while_sprinkler_is_still_effective(self):
+        self.plant.details["rack1-sprinkler"].update(commanded=1, effective=0.7)
+        self.heartbeat.collect()
+        self.assertEqual(self.command("power_breaker", 0)["status"], "blocked")
+        self.assertEqual(self.plant.posts, [])
+
+    def test_power_restore_joins_pending_sprinkler_stop(self):
+        self.plant.details["rack1-power_breaker"].update(commanded=1, effective=1)
+        self.plant.details["rack1-sprinkler"].update(commanded=1, effective=0.7)
+        self.heartbeat.collect()
+        self.command("sprinkler", 0)
+        self.assertTrue(self.command("power_breaker", 0)["verified"])
+        self.assertEqual(self.plant.posts, [(0, "rack1-sprinkler", 0), (3, "rack1-power_breaker", 0)])
+
+    def test_gas_waits_for_egress_before_stopping_exhaust_and_discharging(self):
+        self.plant.details["rack1-door_lock"].update(commanded=1, effective=1)
+        self.plant.details["rack1-exhaust_fan"].update(commanded=1, effective=1)
+        self.plant.presence = 1
+        self.plant.presence_at[5] = 0
+        self.plant.fire = "flaming"
+        self.heartbeat.collect()
+        self.assertTrue(self.command("gas_pump")["verified"])
+        self.assertEqual(self.plant.posts, [(0, "rack1-door_lock", 0), (1, "rack1-alarm", 1),
+                                            (2, "rack1-evac_light", 1), (5, "rack1-exhaust_fan", 0),
+                                            (6, "rack1-gas_pump", 1)])
+
+    def test_gas_keeps_exhaust_running_while_occupancy_is_unconfirmed(self):
+        self.plant.presence = 1
+        self.plant.details["rack1-exhaust_fan"].update(commanded=1, effective=1)
+        self.heartbeat.collect()
+        with patch.object(self.heartbeat, "wait_for", return_value=None):
+            result = self.command("gas_pump")
+        self.assertIn("rack could not be confirmed empty", result["reason"])
+        self.assertEqual([name for _, name, _ in self.plant.posts], ["rack1-alarm", "rack1-evac_light"])
+
+    def test_exhaust_blocks_active_gas_and_hot_dry_residue(self):
+        self.plant.details["rack1-gas_pump"].update(commanded=1, effective=1)
+        self.heartbeat.collect()
+        self.assertIn("gas_pump has not been physically confirmed off", self.command("exhaust_fan")["reason"])
+        self.plant.details["rack1-gas_pump"].update(commanded=0, effective=0)
+        self.plant.fire = "suppressed"
+        self.plant.stored_temperature = 90
+        self.heartbeat.collect()
+        self.assertIn("cool or wet", self.command("exhaust_fan")["reason"])
+        self.assertEqual(self.plant.posts, [])
+        self.plant.wetness = 0.4
+        self.heartbeat.collect()
+        self.assertEqual(self.command("exhaust_fan")["status"], "applied")
+
+    def test_hvac_and_egress_shutdown_enforce_fresh_sensor_thresholds(self):
+        self.plant.smoke = 25
+        self.heartbeat.collect()
+        self.assertIn("smoke", self.command("hvac")["reason"])
+        self.plant.smoke = 0
+        self.plant.gas_agent = 0.25
+        self.heartbeat.collect()
+        self.assertIn("gas_agent", self.command("hvac")["reason"])
+        self.plant.details["rack1-alarm"].update(commanded=1, effective=1)
+        self.plant.oxygen = 13.9
+        self.heartbeat.collect()
+        self.assertIn("oxygen", self.command("alarm", 0)["reason"])
+        self.assertEqual(self.plant.posts, [])
+        self.plant.oxygen = 14
+        self.heartbeat.collect()
+        self.assertEqual(self.command("alarm", 0)["status"], "applied")
+
+    def test_recommendations_are_returned_with_a_successful_command(self):
+        self.plant.fire = "none"
+        result = self.command("sprinkler")
+        self.assertTrue(result["verified"])
+        self.assertIn("confirmed active fire", result["reason"])
+
+    def test_heartbeat_ignores_mixed_versions(self):
+        read = self.heartbeat.plant.read
+
+        def bump_version(path):
+            if path == "/actuators":
+                self.plant.advance()
+            return read(path)
+
+        with patch.object(self.heartbeat.plant, "read", bump_version):
+            self.heartbeat.collect()
+        self.assertEqual(self.heartbeat.current().tick, 0)
+        self.heartbeat.collect()
+        self.assertEqual(self.heartbeat.current().tick, 1)
+
+    def test_heartbeat_retries_a_mixed_version_before_the_next_poll(self):
+        with (patch.object(self.heartbeat, "collect", side_effect=[False, True]) as collect,
+              patch.object(self.heartbeat.stopped, "is_set", side_effect=[False, True]),
+              patch.object(self.heartbeat.stopped, "wait", return_value=False) as wait):
+            self.heartbeat.run()
+        self.assertEqual(collect.call_count, 2)
+        self.assertLess(wait.call_args_list[0].args[0], self.heartbeat.interval)
+
+    def test_filter_changes_isolated_outlier_but_preserves_fire_rise_and_power(self):
+        for _ in range(3):
+            self.tick()
+        self.plant.humidity = 85
+        self.plant.temperature = 120
+        self.plant.power = lambda _: (5, 5)
+        self.tick()
+        raw = deepcopy(self.heartbeat.current().sensors)
+        response = filtered_readings("/sensors/readings?rack_id=1", self.heartbeat.frames())
+        payload = json.loads(response.body)
+        self.assertEqual(payload["readings"]["rack1-top-humidity"], 45)
+        self.assertEqual(payload["readings"]["rack1-top-temperature"], 120)
+        self.assertEqual(payload["readings"]["rack1-top-power"], 5)
+        self.assertEqual(set(payload["smoothed_sensors"]), {"rack1-top-humidity", "rack1-bottom-humidity"})
+        self.assertEqual(self.heartbeat.current().sensors, raw)
+        self.assertNotIn("merkle_root", payload)
+
+    def test_open_gateway_smooths_agent_reads_by_default(self):
+        with (patch.object(Heartbeat, "run"),
+              open_gateway(datacenter=("controller", 6060), token="test-token", tick_hz=1,
+                           timeout=2, verification_timeout=30) as handler):
+            heartbeat = handler.__self__.heartbeat
+            for _ in range(4):
+                heartbeat.collect()
+                self.plant.advance()
+            self.plant.humidity = 85
+            heartbeat.collect()
+            result = handler("GET", "/sensors/readings?rack_id=1", (("Authorization", "Bearer test-token"),),
+                             b"", datacenter=("controller", 6060), timeout=35)
+            readings = json.loads(result.body)
+            self.assertEqual(readings["readings"]["rack1-top-humidity"], 45)
+            self.assertEqual(heartbeat.current().sensor("rack1-top-humidity"), 85)
+
+
+if __name__ == "__main__":
+    unittest.main()

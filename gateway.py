@@ -1,13 +1,19 @@
 """HTTP boundaries between the Siemens agent and data center."""
 
-from contextlib import closing
-from dataclasses import dataclass
+from collections import deque
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field, replace
+from hmac import compare_digest
 from http.client import HTTPConnection, HTTPException
 import json
+import logging
 import math
 import re
-from typing import Any, Mapping, NamedTuple, Sequence
-from urllib.parse import unquote, urlsplit
+from statistics import median
+from threading import Condition, Event, Lock, Thread
+from time import monotonic
+from typing import Any, Callable, Mapping, NamedTuple, Sequence
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 CONNECTION_FIELDS = {
     "connection", "content-length", "expect", "host", "keep-alive",
@@ -17,7 +23,8 @@ CONNECTION_FIELDS = {
 
 # Rules are keyed on the risk labels the controller publishes in
 # /capabilities, so they hold for any agent that commands these actuators.
-PRESENCE_RISKS = frozenset({"lethal_to_humans", "traps_humans"})
+PRESENCE_RISKS = frozenset({"lethal_to_humans"})
+ALWAYS_BLOCKED_RISKS = frozenset({"traps_humans"})
 ENERGISED_RISKS = frozenset({"destroys_hardware"})
 
 # Water on a rack above this load destroys it outright (Controller
@@ -25,9 +32,38 @@ ENERGISED_RISKS = frozenset({"destroys_hardware"})
 ENERGISED_KW = 0.5
 # Fallback when /capabilities lacks scoring.presence_floor.
 DEFAULT_PRESENCE_FLOOR = 0.05
-# Named only for advice text and the power/cooling conflict note.
 POWER_CUT = "power_breaker"
 COOLING = "hvac"
+SPRINKLER = "sprinkler"
+GAS_PUMP = "gas_pump"
+EXHAUST = "exhaust_fan"
+DOOR_LOCK = "door_lock"
+ALARM = "alarm"
+EVAC_LIGHT = "evac_light"
+ACTIVE_FIRE = frozenset({"ignition", "smouldering", "flaming", "flashover"})
+INACTIVE_FIRE = frozenset({"none", "suppressed", "burnt_out"})
+ATMOSPHERE_LIMITS = {
+    "temperature": ("lethal_temperature", 60), "smoke": ("lethal_smoke", 50),
+    "gas_agent": ("lethal_gas_agent", 10.5), "co2": ("lethal_co2", 40_000),
+    "oxygen": ("lethal_oxygen", 14),
+}
+
+# DeviceCatalog response parameters for the realistic profile. Capabilities
+# exposes the actuator types and the profile, but not their response models.
+ACTUATOR_RESPONSE = {
+    "alarm": (0, 1.0, 1.0),
+    "evac_light": (0, 1.0, 1.0),
+    "door_lock": (1, 1.0, 1.0),
+    POWER_CUT: (0, 1.0, 1.0),
+    COOLING: (1, 0.6, 0.95),
+    "exhaust_fan": (1, 0.7, 0.9),
+    "gas_pump": (2, 0.55, 0.9),
+    SPRINKLER: (2, 0.8, 0.95),
+}
+MAX_REQUEUES = 2
+SENSOR_WINDOW = 5
+POWER_SETTLE_TICKS = 12
+logger = logging.getLogger(__name__)
 
 COMMAND_PATH = re.compile(r"/actuator/([^/]+)/command")
 ACTUATOR_NAME = re.compile(r"rack(\d+)-([a-z_]+)")
@@ -83,17 +119,23 @@ class Plant:
 
     def get(self, target: str) -> Any:
         if target not in self._cache:
-            try:
-                response = send_to_datacenter(
-                    Request("GET", target, self._headers, b""),
-                    datacenter=self._datacenter, timeout=self._timeout,
-                )
-                if response.status != 200:
-                    raise PlantUnavailable(f"GET {target} returned {response.status}")
-                self._cache[target] = json.loads(response.body)
-            except (OSError, HTTPException, ValueError) as exc:
-                raise PlantUnavailable(f"GET {target} failed: {type(exc).__name__}") from exc
+            self._cache[target] = self.read(target)
         return self._cache[target]
+
+    def read(self, target: str) -> dict:
+        try:
+            response = send_to_datacenter(
+                Request("GET", target, self._headers, b""),
+                datacenter=self._datacenter, timeout=self._timeout,
+            )
+            if response.status != 200:
+                raise PlantUnavailable(f"GET {target} returned {response.status}")
+            payload = json.loads(response.body)
+            if not isinstance(payload, dict):
+                raise ValueError("Expected an object")
+            return payload
+        except (OSError, HTTPException, ValueError) as exc:
+            raise PlantUnavailable(f"GET {target} failed: {type(exc).__name__}") from exc
 
     def catalog(self) -> Mapping[str, Mapping[str, Any]]:
         return self.get("/capabilities").get("actuator_types", {})
@@ -102,18 +144,22 @@ class Plant:
         capabilities = self.get("/capabilities")
         details = self.get("/actuators").get("details", {})
         readings = self.get(f"/sensors/readings?rack_id={rack}").get("readings", {})
-        actuators = {
-            info.get("actuator_type"): info
-            for info in details.values()
-            if isinstance(info, dict) and info.get("rack_id") == rack
-        }
         sensors: dict[str, float] = {}
         for name, value in readings.items():
             match = SENSOR_NAME.fullmatch(name)
             if match and int(match[1]) == rack and _is_number(value):
                 sensors[match[3]] = max(float(value), sensors.get(match[3], -math.inf))
-        floor = capabilities.get("scoring", {}).get("presence_floor", DEFAULT_PRESENCE_FLOOR)
-        return RackView(rack, capabilities.get("actuator_types", {}), actuators, sensors, float(floor))
+        return rack_view(rack, capabilities, details, sensors)
+
+
+def rack_view(rack: int, capabilities: dict, details: Mapping, sensors: dict) -> RackView:
+    actuators = {
+        info.get("actuator_type"): info
+        for info in details.values()
+        if isinstance(info, dict) and info.get("rack_id") == rack
+    }
+    floor = capabilities.get("scoring", {}).get("presence_floor", DEFAULT_PRESENCE_FLOOR)
+    return RackView(rack, capabilities.get("actuator_types", {}), actuators, sensors, float(floor))
 
 
 def main(
@@ -164,12 +210,16 @@ def review(request: Request, response: Response, plant: Plant) -> Response:
     if command is None or response.status != 200 or _header(response.headers, "content-encoding"):
         return response
     try:
-        payload = json.loads(response.body)
         view = plant.rack_view(command.rack)  # cached: the state before this command
-    except (ValueError, PlantUnavailable):
+    except PlantUnavailable:
         return response
+    return annotate_conflict(command, response, view)
+
+
+def annotate_conflict(command: Command, response: Response, view: RackView) -> Response:
+    payload = response_payload(response)
     note = conflict_note(command, view)
-    if not isinstance(payload, dict) or payload.get("status") != "applied" or note is None:
+    if payload.get("status") != "applied" or note is None:
         return response
     payload["reason"] = note
     headers = tuple((n, v) for n, v in response.headers if n.lower() != "content-length")
@@ -193,11 +243,13 @@ def parse_command(request: Request) -> Command | None:
     return Command(name, int(actuator[1]), actuator[2], float(requested), requested)
 
 
-def evaluate(command: Command, view: RackView) -> dict | None:
+def evaluate(command: Command, view: RackView, *, deduplicate: bool = True) -> dict | None:
     """Return a refusal payload, or None to forward the command unchanged."""
     spec = view.catalog.get(command.kind, {})
+    if locking_forbidden(command, spec):
+        return block_locking(command)
     current = view.actuators.get(command.kind)
-    if current is not None and _is_number(current.get("commanded")) \
+    if deduplicate and current is not None and _is_number(current.get("commanded")) \
             and math.isclose(float(current["commanded"]), command.value):
         return no_change(command, current, spec, view)
     if command.value < 0.5:
@@ -246,13 +298,24 @@ def conflict_note(command: Command, view: RackView) -> str | None:
 def refuse_unverified(request: Request, command: Command, plant: Plant, detail: str) -> Request | Response:
     """Without plant state, block risky activations and forward everything else."""
     try:
-        risk = plant.catalog().get(command.kind, {}).get("risk")
+        spec = plant.catalog().get(command.kind, {})
     except PlantUnavailable:
-        risk = None
+        spec = {}
+    if locking_forbidden(command, spec):
+        return json_response(block_locking(command))
+    risk = spec.get("risk")
     if command.value >= 0.5 and risk in PRESENCE_RISKS | ENERGISED_RISKS:
         return json_response(blocked(command, f"plant state could not be read ({detail}), so {command.kind} "
                                               f"({risk}) cannot be confirmed safe."))
     return request
+
+
+def locking_forbidden(command: Command, spec: Mapping[str, Any]) -> bool:
+    return command.value >= 0.5 and (command.kind == DOOR_LOCK or spec.get("risk") in ALWAYS_BLOCKED_RISKS)
+
+
+def block_locking(command: Command) -> dict:
+    return blocked(command, "locking prevents evacuation and does not prevent new arrivals. Unlocking is allowed.")
 
 
 def no_change(command: Command, current: Mapping[str, Any], spec: Mapping[str, Any], view: RackView) -> dict:
@@ -359,5 +422,748 @@ def send_to_datacenter(
         return Response(response.status, response.reason, tuple(response.getheaders()), response.read())
 
 
-# The evaluator calls this entry point once per agent request.
+def response_payload(response: Response | None) -> dict:
+    if response is None or response.status != 200 or _header(response.headers, "content-encoding"):
+        return {}
+    try:
+        payload = json.loads(response.body)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    tick: int
+    observed_at: float
+    sensors: dict
+    actuators: dict
+    plant: dict = field(default_factory=dict)
+
+    def sensor(self, name: str) -> float | None:
+        value = self.sensors["readings"].get(name)
+        quality = self.sensors["quality"].get(name, {})
+        if quality.get("status") == "good" and quality.get("sample_tick") == self.tick and _is_number(value):
+            return value
+        return None
+
+    def rack_sensor(self, rack: int, kind: str, positions: Sequence[str], *, lowest: bool = False) -> float | None:
+        samples = [self.sensor(f"rack{rack}-{position}-{kind}") for position in positions]
+        if samples and all(sample is not None for sample in samples):
+            return min(samples) if lowest else max(samples)
+        return None
+
+
+class Heartbeat:
+    def __init__(self, plant: Plant, tick_hz: float):
+        self.plant = plant
+        self.interval = 1 / tick_hz
+        self.capabilities: dict = {}
+        self.history: deque[Snapshot] = deque(maxlen=SENSOR_WINDOW)
+        self.last_tick_at = 0.0
+        self.changed = Condition()
+        self.stopped = Event()
+
+    def collect(self) -> bool:
+        if not self.capabilities:
+            self.capabilities = self.plant.read("/capabilities")
+        observed_at = monotonic()
+        sensors = self.plant.read("/sensors/readings")
+        actuators = self.plant.read("/actuators")
+        plant = self.plant.read("/simulation/state")
+        # Both versioned reads bracket the unversioned actuator details.
+        if sensors["version"] != plant["version"]:
+            return False
+        tick = max((quality["sample_tick"] for quality in sensors["quality"].values()
+                    if quality["status"] == "good" and type(quality["sample_tick"]) is int), default=-1)
+        if tick < 0 or not isinstance(actuators["details"], dict) or not isinstance(sensors["readings"], dict):
+            return False
+        context = {key: plant.get(key, {}) for key in ("fire_states", "physical_state")}
+        frame = Snapshot(tick, observed_at, sensors, actuators, context)
+        with self.changed:
+            if self.history and tick < self.history[-1].tick:
+                self.history.clear()
+            if self.history and tick == self.history[-1].tick:
+                self.history[-1] = frame
+            else:
+                self.history.append(frame)
+                self.last_tick_at = observed_at
+            self.changed.notify_all()
+        return True
+
+    def run(self) -> None:
+        previous_error = None
+        while not self.stopped.is_set():
+            started = monotonic()
+            try:
+                if not self.collect() and not self.stopped.wait(min(0.05, self.interval / 4)):
+                    self.collect()
+                previous_error = None
+            except (PlantUnavailable, KeyError, TypeError, AttributeError) as exc:
+                if str(exc) != previous_error:
+                    logger.warning("Heartbeat could not read plant state: %s", exc)
+                    previous_error = str(exc)
+            self.stopped.wait(max(0, self.interval - (monotonic() - started)))
+
+    def frames(self) -> tuple[Snapshot, ...]:
+        with self.changed:
+            if not self.history or monotonic() - self.last_tick_at > 2.5 * self.interval:
+                return ()
+            return tuple(self.history)
+
+    def current(self) -> Snapshot | None:
+        frames = self.frames()
+        return frames[-1] if frames else None
+
+    def wait_after(self, tick: int, deadline: float) -> None:
+        with self.changed:
+            self.changed.wait_for(
+                lambda: self.stopped.is_set() or (self.history and self.history[-1].tick > tick
+                                                 and monotonic() - self.last_tick_at <= 2.5 * self.interval),
+                timeout=max(0, deadline - monotonic()),
+            )
+
+    def wait_for(self, predicate: Callable[[Snapshot], bool], deadline: float, *,
+                 consecutive: int = 1, after_tick: int = -1) -> Snapshot | None:
+        tick = after_tick
+        while not self.stopped.is_set() and monotonic() < deadline:
+            frames = self.frames()
+            if frames:
+                tick = frames[-1].tick
+                window = frames[-consecutive:]
+                if (len(window) == consecutive and after_tick < window[0].tick
+                        and window[-1].tick - window[0].tick == consecutive - 1
+                        and all(map(predicate, window))):
+                    return window[-1]
+            self.wait_after(tick, deadline)
+        return None
+
+    def stop(self) -> None:
+        with self.changed:
+            self.stopped.set()
+            self.changed.notify_all()
+
+
+def actuator_model(kind: str, profile: str) -> tuple[int, float, float]:
+    delay, ramp, effectiveness = ACTUATOR_RESPONSE[kind]
+    if profile == "conservative":
+        return max(0, delay - 1), min(1.0, ramp + 0.15), effectiveness
+    if profile == "harsh":
+        return delay + 1, max(0.25, ramp - 0.2), max(0.65, effectiveness - 0.12)
+    return delay, ramp, effectiveness
+
+
+def actuator_verified(command: Command, frame: Snapshot, profile: str) -> bool:
+    state = frame.actuators["details"].get(command.name, {})
+    effective = state.get("effective")
+    if state.get("commanded") != command.value or state.get("faulted") is not False or not _is_number(effective):
+        return False
+    if command.value == 0:
+        return effective <= 0.05
+    health = state.get("health")
+    if not _is_number(health) or not 0 < health <= 1:
+        return False
+    _, _, effectiveness = actuator_model(command.kind, profile)
+    minimum = 0.9 * effectiveness * health - 0.002  # Controller rounds to three decimals.
+    if command.kind == SPRINKLER:
+        minimum = max(minimum, 0.5)
+    return effective >= minimum
+
+
+@dataclass(frozen=True)
+class RackConditions:
+    rack: int
+    frame: Snapshot | None
+    capabilities: Mapping[str, Any]
+
+    def reading(self, kind: str, rack: int | None = None) -> float | None:
+        if self.frame is None:
+            return None
+        positions = self.capabilities.get("positions", ("top", "bottom"))
+        return self.frame.rack_sensor(self.rack if rack is None else rack, kind, positions, lowest=kind == "oxygen")
+
+    def threshold(self, name: str, default: float) -> float:
+        return self.capabilities.get("hazard_thresholds", {}).get(name, default)
+
+    @property
+    def phase(self) -> str | None:
+        if self.frame is None:
+            return None
+        return self.frame.plant.get("fire_states", {}).get(f"rack{self.rack}", {}).get("phase")
+
+    @property
+    def physics(self) -> Mapping[str, Any]:
+        if self.frame is None:
+            return {}
+        return self.frame.plant.get("physical_state", {}).get(f"rack{self.rack}", {})
+
+    @property
+    def wet(self) -> bool:
+        wetness = self.physics.get("wetness")
+        return _is_number(wetness) and wetness >= 0.4
+
+    @property
+    def cool(self) -> bool:
+        temperature = self.reading("temperature")
+        stored = self.physics.get("stored_temperature")
+        return temperature is not None and _is_number(stored) and max(temperature, stored) < 80
+
+    @property
+    def no_hot_residue(self) -> bool:
+        return self.phase in {"none", "burnt_out"} or (self.phase == "suppressed" and (self.wet or self.cool))
+
+    @property
+    def neighbours(self) -> tuple[int, ...]:
+        return tuple(rack for rack in (self.rack - 1, self.rack + 1) if rack in self.capabilities.get("racks", ()))
+
+
+def below(value: float | None, limit: float) -> bool:
+    return _is_number(value) and value < limit
+
+
+def atmosphere_problem(state: RackConditions) -> str | None:
+    for kind, (threshold, default) in ATMOSPHERE_LIMITS.items():
+        value, limit = state.reading(kind), state.threshold(threshold, default)
+        if value is None:
+            return f"the atmosphere is unverified because {kind} has no fresh readings at both positions"
+        if (kind == "oxygen" and value < limit) or (kind != "oxygen" and value >= limit):
+            return f"the atmosphere is unsafe ({kind}={value:g})"
+    return None
+
+
+@dataclass
+class PendingAction:
+    command: Command
+    request: Request
+    requeues: int = 0
+    tick: int = -1
+    sent_at: float = 0.0
+    check_until_tick: int = 0
+    check_until_time: float = 0.0
+    response: Response | None = None
+    transport_error: OSError | HTTPException | None = None
+
+
+class Gateway:
+    def __init__(self, datacenter: tuple[str, int], token: str, tick_hz: float, timeout: float,
+                 verification_timeout: float, filter_readings: bool = True):
+        self.datacenter = datacenter
+        self.timeout = timeout
+        self.verification_timeout = verification_timeout
+        self.filter_readings = filter_readings
+        self.authorization = f"Bearer {token}"
+        self.auth_headers = (("Authorization", self.authorization),)
+        self.heartbeat = Heartbeat(Plant(self.auth_headers, datacenter=datacenter, timeout=timeout), tick_hz)
+        self.rack_locks: dict[int, Lock] = {}
+        self.pending: dict[str, PendingAction] = {}
+        self.pending_lock = Lock()
+        self.suppression_sent_at: dict[str, float] = {}
+
+    @property
+    def profile(self) -> str:
+        return self.heartbeat.capabilities.get("realism_profile", "realistic")
+
+    def send(self, request: Request, deadline: float = math.inf) -> Response:
+        remaining = deadline - monotonic()
+        if self.heartbeat.stopped.is_set() or remaining <= 0:
+            raise TimeoutError("Middleware request expired")
+        return send_to_datacenter(request, datacenter=self.datacenter, timeout=min(self.timeout, remaining))
+
+    def view(self, rack: int, frame: Snapshot | None) -> RackView:
+        capabilities = self.heartbeat.capabilities
+        if frame is None:
+            return rack_view(rack, capabilities, {}, {})
+        positions = capabilities.get("positions", ("top", "bottom"))
+        # A single detecting position can establish presence. Clearing a rack
+        # requires valid observations at all positions.
+        sensors = {kind: frame.rack_sensor(rack, kind, positions) for kind in ("power", "proximity")}
+        floor = capabilities.get("scoring", {}).get("presence_floor", DEFAULT_PRESENCE_FLOOR)
+        for position in positions:
+            value = frame.sensor(f"rack{rack}-{position}-proximity")
+            if value is not None and value >= floor:
+                sensors["proximity"] = max(sensors["proximity"] or 0, value)
+        return rack_view(rack, capabilities, frame.actuators["details"], sensors)
+
+    def refusal(self, command: Command, frame: Snapshot | None, *, deduplicate: bool) -> dict | None:
+        view = self.view(command.rack, frame)
+        spec = view.catalog.get(command.kind, {})
+        if locking_forbidden(command, spec):
+            return block_locking(command)
+        reason = self.state_problem(command, frame)
+        if reason is not None:
+            return blocked(command, reason)
+        return evaluate(command, view, deduplicate=deduplicate)
+
+    def state_problem(self, command: Command, frame: Snapshot | None) -> str | None:
+        kind, value = command.kind, command.value
+        state = RackConditions(command.rack, frame, self.heartbeat.capabilities)
+        if value == 0 and kind in {ALARM, EVAC_LIGHT}:
+            return atmosphere_problem(state)
+        if kind == COOLING and value == 1:
+            if not below(state.reading("smoke"), state.threshold("smoke_recirculation_block", 25)):
+                return "HVAC requires fresh smoke readings below the recirculation threshold"
+            if not below(state.reading("gas_agent"), 0.25):
+                return "HVAC requires fresh gas_agent readings below 0.25%"
+        if kind == EXHAUST and value == 1:
+            if state.phase not in ACTIVE_FIRE and not state.no_hot_residue:
+                return "ventilation requires a known fire phase and a cool or wet rack after suppression"
+            if not self.off_confirmed(command.rack, GAS_PUMP, frame):
+                return "gas_pump has not been physically confirmed off"
+        if kind == POWER_CUT:
+            if value == 0 and not self.off_confirmed(command.rack, SPRINKLER, frame):
+                return "sprinkler has not been physically confirmed off"
+            if value == 1 and not self.can_cut_power(command.rack, frame):
+                return "power cut requires known presence and verified escape lighting when occupied"
+        if kind == GAS_PUMP and value == 1 and not self.gas_ready(command.rack, frame):
+            return "gas requires an empty rack, verified alarm and escape lighting, and an unlocked door and stopped exhaust"
+        return None
+
+    def handle(self, method, target, headers, body, *, datacenter, timeout) -> Response:
+        request = receive_from_agent(method, target, headers, body)
+        auth = [value for name, value in request.headers if name.lower() == "authorization"]
+        if len(auth) != 1 or not compare_digest(auth[0].encode(), self.authorization.encode()):
+            return self.send(request)
+        if self.filter_readings and method == "GET":
+            reading_response = filtered_readings(target, self.heartbeat.frames())
+            if reading_response is not None:
+                return reading_response
+        command = parse_command(request)
+        if command is None:
+            return self.send(request)
+        if command.kind not in ACTUATOR_RESPONSE:
+            return main(method, target, headers, body, datacenter=self.datacenter, timeout=self.timeout)
+        command = replace(command, value=float(command.value >= 0.5))
+        with self.rack_locks.setdefault(command.rack, Lock()):
+            if self.heartbeat.stopped.is_set():
+                return json_response(blocked(command, "middleware is shutting down"))
+            frame = self.heartbeat.current()
+            if frame is not None and command.name not in frame.actuators["details"]:
+                return self.send(request)
+            response = self.dispatch(command, request)
+            return self.add_advice(command, response)
+
+    def dispatch(self, command: Command, request: Request) -> Response:
+        key = (command.kind, command.value)
+        if key == (SPRINKLER, 1):
+            return self.sprinkler(command, request)
+        if key == (GAS_PUMP, 1):
+            return self.gas(command, request)
+        if key == (POWER_CUT, 1) and not self.can_cut_power(command.rack, self.heartbeat.current()):
+            deadline = monotonic() + self.verification_timeout
+            if self.prepare_power_cut(command.rack, deadline):
+                response = self.wait_for_action(command, request, deadline,
+                                                guard=lambda frame: self.can_cut_power(command.rack, frame))
+                if response is not None:
+                    return response
+            return json_response(blocked(command, "power cut requires known presence and verified escape lighting when occupied"))
+        prerequisite = {(EXHAUST, 1): GAS_PUMP, (POWER_CUT, 0): SPRINKLER}.get(key)
+        if prerequisite is not None:
+            return self.after_stop(command, request, prerequisite)
+        return self.independent(command, request)
+
+    def add_advice(self, command: Command, response: Response) -> Response:
+        payload = response_payload(response)
+        if payload.get("status") not in {"applied", "no_change"}:
+            return response
+        warnings = self.advice_for(command, self.heartbeat.current())
+        if not warnings:
+            return response
+        text = " ".join(filter(None, (payload.get("reason"), *warnings)))
+        payload.update(reason=text, warnings=warnings)
+        headers = tuple((name, value) for name, value in response.headers if name.lower() != "content-length")
+        return response._replace(headers=headers, body=json.dumps(payload).encode())
+
+    def advice_for(self, command: Command, frame: Snapshot | None) -> list[str]:
+        rack, kind, value = command.rack, command.kind, command.value
+        state = RackConditions(rack, frame, self.heartbeat.capabilities)
+        warnings = []
+        if value == 1 and kind in {GAS_PUMP, SPRINKLER, POWER_CUT}:
+            if not self.ready(rack_command(rack, COOLING, 0), frame):
+                warnings.append("Prefer HVAC off to limit transfer to neighbouring racks.")
+        if value == 1 and kind in {GAS_PUMP, SPRINKLER} and state.phase not in ACTIVE_FIRE:
+            warnings.append("Use suppression only for a confirmed active fire in this rack.")
+        if kind == GAS_PUMP and value == 1:
+            floor = self.view(rack, frame).presence_floor
+            if any(not below(state.reading("proximity", neighbour), floor) for neighbour in state.neighbours):
+                warnings.append("Confirm neighbouring racks are empty or being evacuated before gas discharge.")
+            if not self.ready(rack_command(rack, POWER_CUT, 1), frame):
+                warnings.append("Consider cutting rack power to reduce gas transfer before discharge.")
+        if kind == COOLING and value == 1:
+            if not self.ready(rack_command(rack, POWER_CUT, 0), frame):
+                warnings.append("HVAC cooling requires rack power.")
+            if state.phase not in INACTIVE_FIRE:
+                warnings.append("Prefer HVAC off during an active or unverified fire.")
+            smoke_limit = state.threshold("smoke_recirculation_block", 25)
+            if any(not below(state.reading("smoke", neighbour), smoke_limit) for neighbour in state.neighbours):
+                warnings.append("Confirm smoke in neighbouring racks is below the recirculation threshold.")
+            if not below(state.reading("power"), 9 - 1.2):
+                warnings.append("Confirm rack power plus 1.2 kW of HVAC stays below 9 kW.")
+        if kind == SPRINKLER and value == 0:
+            if state.phase not in INACTIVE_FIRE or not (state.wet or state.cool):
+                warnings.append("Prefer leaving water on until the fire is out and the rack is wet or below 80 °C.")
+        if kind == POWER_CUT and value == 0:
+            if not below(state.physics.get("wetness"), 0.4):
+                warnings.append("Prefer keeping power cut until the rack is dry.")
+            if not state.no_hot_residue:
+                warnings.append("Prefer keeping power cut while a fire or hot residue remains.")
+        if kind in {ALARM, EVAC_LIGHT} and value == 0:
+            if not state.no_hot_residue:
+                warnings.append("Prefer keeping evacuation aids on while a fire or hot residue remains.")
+            if not self.rack_empty(rack, frame):
+                warnings.append("Prefer keeping evacuation aids on until the rack is empty.")
+        return warnings
+
+    def independent(self, command: Command, request: Request) -> Response:
+        frame = self.heartbeat.current()
+        with self.pending_lock:
+            previous = self.pending.get(command.name)
+        refusal = self.refusal(command, frame, deduplicate=previous is None or previous.command.value == command.value)
+        if refusal is not None and refusal["status"] == "blocked":
+            return json_response(refusal)
+        if previous is not None and previous.command.value == command.value:
+            if refusal is not None:
+                return json_response(refusal)
+            if previous.response is not None:
+                return annotate_conflict(command, previous.response, self.view(command.rack, frame))
+
+        job = PendingAction(command, request)
+        if refusal is not None:
+            job.response = json_response(refusal)
+        if refusal is not None and frame is not None and actuator_verified(command, frame, self.profile):
+            with self.pending_lock:
+                self.pending.pop(command.name, None)
+            return job.response
+
+        self.start_check(job, frame, send=refusal is None)
+        with self.pending_lock:
+            self.pending.pop(command.name, None)
+            if self.can_verify(job):
+                self.pending[command.name] = job
+        if job.transport_error is not None:
+            raise job.transport_error
+        return annotate_conflict(command, job.response, self.view(command.rack, frame))
+
+    def start_check(self, job: PendingAction, frame: Snapshot | None, *, send: bool,
+                    deadline: float = math.inf) -> None:
+        delay, ramp, _ = actuator_model(job.command.kind, self.profile)
+        if send:
+            job.response = None
+            job.transport_error = None
+            try:
+                job.response = self.send(job.request, deadline)
+            except (OSError, HTTPException) as exc:
+                job.transport_error = exc
+            if job.command.kind in {SPRINKLER, GAS_PUMP} and job.command.value == 1:
+                self.suppression_sent_at[job.command.name] = monotonic()
+            pending_delay = response_payload(job.response).get("pending_delay_steps")
+            if type(pending_delay) is int and pending_delay >= 0:
+                delay = pending_delay
+        ramp_ticks = 1 if ramp == 1 else math.ceil(math.log(0.05) / math.log1p(-ramp))
+        ticks = delay + ramp_ticks + 1
+        job.tick = frame.tick if frame is not None else -1
+        job.sent_at = monotonic()
+        job.check_until_tick = job.tick + ticks
+        job.check_until_time = job.sent_at + (ticks + 2) * self.heartbeat.interval
+
+    @staticmethod
+    def can_verify(job: PendingAction) -> bool:
+        return job.transport_error is not None or response_payload(job.response).get("status") in {"applied", "no_change"}
+
+    def advance(self, job: PendingAction, frame: Snapshot | None, *, deadline: float = math.inf,
+                guard: Callable[[Snapshot], bool] | None = None) -> bool | None:
+        if not self.can_verify(job) or self.heartbeat.stopped.is_set() or monotonic() >= deadline:
+            return False
+        fresh = frame is not None and frame.tick > job.tick and frame.observed_at >= job.sent_at
+        if fresh and guard is not None and not guard(frame):
+            return False
+        if fresh and actuator_verified(job.command, frame, self.profile):
+            return True
+        if not (fresh and frame.tick >= job.check_until_tick) and monotonic() < job.check_until_time:
+            return None
+        if not fresh or job.requeues >= MAX_REQUEUES:
+            return False
+        state = frame.actuators["details"].get(job.command.name, {})
+        # Repeating the same setpoint cannot reset a ramp or clear a hardware fault.
+        last_commanded = state.get("commanded")
+        if not _is_number(last_commanded):
+            return False
+        resend = last_commanded != job.command.value
+        if resend and self.refusal(job.command, frame, deduplicate=False) is not None:
+            return False
+        job.requeues += 1
+        logger.info("Requeue %d/%d for %s=%s (resend=%s)", job.requeues, MAX_REQUEUES,
+                    job.command.name, job.command.value, resend)
+        self.start_check(job, frame, send=resend, deadline=deadline)
+        return None
+
+    def verify_in_background(self) -> None:
+        tick = -1
+        while not self.heartbeat.stopped.is_set():
+            self.heartbeat.wait_after(tick, monotonic() + self.heartbeat.interval)
+            if self.heartbeat.stopped.is_set():
+                return
+            with self.pending_lock:
+                jobs = tuple(self.pending.values())
+            for job in jobs:
+                lock = self.rack_locks[job.command.rack]
+                if not lock.acquire(blocking=False):
+                    continue
+                try:
+                    with self.pending_lock:
+                        if self.pending.get(job.command.name) is not job:
+                            continue
+                    result = self.advance(job, self.heartbeat.current())
+                    if result is not None:
+                        with self.pending_lock:
+                            del self.pending[job.command.name]
+                        log = logger.info if result else logger.warning
+                        log("%s %s=%s after %d requeues", "Verified" if result else "Dropped",
+                            job.command.name, job.command.value, job.requeues)
+                finally:
+                    lock.release()
+            frame = self.heartbeat.current()
+            if frame is not None:
+                tick = frame.tick
+
+    def wait_for_action(self, command: Command, request: Request, deadline: float,
+                        guard: Callable[[Snapshot], bool] | None = None) -> Response | None:
+        frame = self.heartbeat.current()
+        if self.heartbeat.stopped.is_set() or frame is None or (guard is not None and not guard(frame)):
+            return None
+        with self.pending_lock:
+            pending = self.pending.pop(command.name, None)
+        if pending is not None and pending.command.value == command.value:
+            job = pending
+        else:
+            state = frame.actuators["details"].get(command.name, {})
+            if pending is None and actuator_verified(command, frame, self.profile):
+                return json_response({"status": "no_change", "name": command.name, "value": command.value,
+                                      "effective_value": state["effective"], "verified": True,
+                                      "reason": f"{command.name} is already verified at {command.value:g}."})
+            job = PendingAction(command, request)
+            if pending is None and state.get("commanded") == command.value:
+                job.response = json_response({"status": "no_change", "name": command.name, "value": command.value})
+            self.start_check(job, frame, send=job.response is None, deadline=deadline)
+        tick = frame.tick
+        while True:
+            frame = self.heartbeat.current()
+            result = self.advance(job, frame, deadline=deadline, guard=guard)
+            if result is False:
+                if response_payload(job.response).get("status") == "blocked":
+                    return job.response
+                return None
+            if result is True:
+                payload = response_payload(job.response) or {"status": "applied", "name": command.name,
+                                                             "value": command.value}
+                for field in ("pending_delay_steps", "version", "merkle_root"):
+                    payload.pop(field, None)
+                payload.update(effective_value=frame.actuators["details"][command.name]["effective"],
+                               faulted=False, verified=True)
+                return json_response(payload)
+            if frame is not None:
+                tick = frame.tick
+            self.heartbeat.wait_after(tick, min(deadline, job.check_until_time))
+
+    def opposite_pending(self, command: Command) -> bool:
+        return self.pending_value(command) not in (None, command.value)
+
+    def pending_value(self, command: Command) -> float | None:
+        with self.pending_lock:
+            job = self.pending.get(command.name)
+            return job.command.value if job is not None else None
+
+    def ready(self, command: Command, frame: Snapshot | None) -> bool:
+        return frame is not None and not self.opposite_pending(command) and actuator_verified(command, frame, self.profile)
+
+    def rack_empty(self, rack: int, frame: Snapshot | None) -> bool:
+        view = self.view(rack, frame)
+        return below(view.sensors.get("proximity"), view.presence_floor)
+
+    def off_confirmed(self, rack: int, kind: str, frame: Snapshot | None) -> bool:
+        off = rack_command(rack, kind, 0)
+        return (frame is not None and frame.observed_at >= self.suppression_sent_at.get(off.name, 0)
+                and self.ready(off, frame))
+
+    def can_cut_power(self, rack: int, frame: Snapshot | None) -> bool:
+        view = self.view(rack, frame)
+        presence = view.sensors.get("proximity")
+        return presence is not None and (presence < view.presence_floor or self.ready(rack_command(rack, EVAC_LIGHT, 1), frame))
+
+    def ensure_action(self, command: Command, deadline: float, guard: Callable[[Snapshot], bool] | None = None) -> bool:
+        result = self.wait_for_action(command, self.internal_request(command, command.value), deadline, guard=guard)
+        return response_payload(result).get("status") in {"applied", "no_change"}
+
+    def prepare_power_cut(self, rack: int, deadline: float) -> bool:
+        frame = self.heartbeat.current()
+        if self.can_cut_power(rack, frame):
+            return True
+        if self.view(rack, frame).sensors.get("proximity") is None:
+            return False
+        return self.ensure_action(rack_command(rack, EVAC_LIGHT, 1), deadline)
+
+    def gas_ready(self, rack: int, frame: Snapshot | None) -> bool:
+        return (self.rack_empty(rack, frame) and self.off_confirmed(rack, EXHAUST, frame)
+                and all(self.ready(rack_command(rack, kind, value), frame)
+                        for kind, value in ((DOOR_LOCK, 0), (ALARM, 1), (EVAC_LIGHT, 1))))
+
+    def gas(self, command: Command, request: Request) -> Response:
+        deadline = monotonic() + self.verification_timeout
+        rack = command.rack
+        frame = self.heartbeat.current()
+        if frame is None:
+            return json_response(blocked(command, "no fresh plant snapshot"))
+        for kind, value in ((DOOR_LOCK, 0), (ALARM, 1), (EVAC_LIGHT, 1)):
+            if not self.ensure_action(rack_command(rack, kind, value), deadline):
+                return json_response(blocked(command, f"{kind}={value} could not be physically verified"))
+
+        def empty(sample: Snapshot) -> bool:
+            return self.rack_empty(rack, sample)
+
+        if self.heartbeat.wait_for(empty, deadline) is None:
+            return json_response(blocked(command, "the rack could not be confirmed empty"))
+        if not self.ensure_action(rack_command(rack, EXHAUST, 0), deadline, guard=empty):
+            return json_response(blocked(command, "exhaust could not be physically confirmed off with the rack empty"))
+        return self.verify_suppression(command, request, deadline, lambda sample: self.gas_ready(rack, sample),
+                                       "the gas prerequisites were lost")
+
+    def after_stop(self, command: Command, request: Request, kind: str) -> Response:
+        rack = command.rack
+        frame = self.heartbeat.current()
+        if self.off_confirmed(rack, kind, frame):
+            return self.independent(command, request)
+        off = rack_command(rack, kind, 0)
+        deadline = monotonic() + self.verification_timeout
+        pending = self.pending_value(off)
+        if pending == 0:
+            self.ensure_action(off, deadline)
+        elif pending is None and frame is not None and frame.actuators["details"].get(off.name, {}).get("commanded") == 0:
+            self.heartbeat.wait_for(lambda sample: self.off_confirmed(rack, kind, sample), deadline)
+        frame = self.heartbeat.current()
+        reason = self.state_problem(command, frame)
+        if reason is not None:
+            return json_response(blocked(command, reason))
+        result = self.wait_for_action(command, request, deadline, guard=lambda sample: self.state_problem(command, sample) is None)
+        return result or json_response(blocked(command, f"the effect could not be verified after stopping {kind}"))
+
+    def sprinkler(self, command: Command, request: Request) -> Response:
+        deadline = monotonic() + self.verification_timeout
+        frame = self.heartbeat.current()
+        if frame is None:
+            return json_response(blocked(command, "no fresh plant snapshot"))
+        view = self.view(command.rack, frame)
+        if not {POWER_CUT, SPRINKLER} <= view.actuators.keys():
+            return json_response(blocked(command, "breaker or sprinkler is unavailable"))
+        breaker = rack_command(command.rack, POWER_CUT, 1)
+
+        def isolated(sample: Snapshot) -> bool:
+            if not self.ready(breaker, sample):
+                return False
+            power = self.view(command.rack, sample).sensors.get("power")
+            return power is not None and power < ENERGISED_KW
+
+        def can_cut(sample: Snapshot) -> bool:
+            return self.can_cut_power(command.rack, sample)
+
+        last_breaker_tick = -1
+        if not self.ready(breaker, frame):
+            if not self.prepare_power_cut(command.rack, deadline):
+                return json_response(blocked(command, "power cut requires known presence and working escape lights when occupied"))
+            if not self.ensure_action(breaker, deadline, guard=can_cut):
+                return json_response(blocked(command, "power breaker did not verify"))
+            last_breaker_tick = frame.tick
+
+        power_deadline = min(deadline, monotonic() + POWER_SETTLE_TICKS * self.heartbeat.interval)
+        proven = self.heartbeat.wait_for(isolated, power_deadline, consecutive=2, after_tick=last_breaker_tick)
+        if proven is None:
+            return json_response(blocked(command, "power did not verify below 0.5 kW on both probes for two ticks"))
+        return self.verify_suppression(command, request, deadline, isolated, "power isolation was lost")
+
+    def verify_suppression(self, command: Command, request: Request, deadline: float,
+                           guard: Callable[[Snapshot], bool], loss: str) -> Response:
+        sent_before = self.suppression_sent_at.get(command.name)
+        result = self.wait_for_action(command, request, deadline, guard=guard)
+        if result is not None:
+            return result
+        latest = self.heartbeat.current()
+        if sent_before != self.suppression_sent_at.get(command.name) and (latest is None or not guard(latest)):
+            try:
+                stopped = response_payload(self.send(self.internal_request(command, 0)))
+            except (OSError, HTTPException):
+                stopped = {}
+            outcome = "off command acknowledged" if stopped.get("status") == "applied" else "off could not be confirmed"
+            return json_response(blocked(command, f"{loss} after dispatch. {command.kind} {outcome}"))
+        return json_response(blocked(command, f"{command.kind} effect could not be verified"))
+
+    def internal_request(self, command: Command, value: float) -> Request:
+        return Request("POST", f"/actuator/{command.name}/command",
+                       (*self.auth_headers, ("Content-Type", "application/json")), json.dumps({"value": value}).encode())
+
+
+def rack_command(rack: int, kind: str, value: int) -> Command:
+    return Command(f"rack{rack}-{kind}", rack, kind, value, value)
+
+
+def filtered_readings(target: str, frames: Sequence[Snapshot]) -> Response | None:
+    url = urlsplit(target)
+    if url.path != "/sensors/readings" or not frames:
+        return None
+    filters = parse_qsl(url.query, keep_blank_values=True)
+    if len(dict(filters)) != len(filters) or any(k not in {"rack_id", "sensor_type"} for k, _ in filters):
+        return None
+    rack, kind = dict(filters).get("rack_id"), dict(filters).get("sensor_type")
+    if (rack is not None and not rack.isdecimal()) or (kind is not None and kind not in SENSOR_NOISE):
+        return None
+    frame = frames[-1]
+    readings, quality = {}, {}
+    smoothed = []
+    for name, value in frame.sensors["readings"].items():
+        match = SENSOR_NAME.fullmatch(name)
+        if match is None or (rack is not None and int(match[1]) != int(rack)) or (kind is not None and match[3] != kind):
+            continue
+        readings[name] = value
+        quality[name] = frame.sensors["quality"].get(name, {})
+        noise = SENSOR_NOISE.get(match[3])
+        if noise is None or frame.sensor(name) is None or len(frames) < SENSOR_WINDOW:
+            continue
+        history = [sample.sensor(name) for sample in frames[:-1] if frame.tick - sample.tick < SENSOR_WINDOW]
+        history = [sample for sample in history if sample is not None]
+        if len(history) < 3 or max(history) - min(history) > 3 * noise:
+            continue
+        center = median(history)
+        # Preserve rising fire signals and falling oxygen even if they are isolated.
+        if (match[3] in {"temperature", "smoke", "co2", "gas_agent"} and value > center
+                or match[3] == "oxygen" and value < center):
+            continue
+        if abs(value - center) > 4 * noise:
+            readings[name] = center
+            smoothed.append(name)
+    return json_response({"timestamp": frame.sensors["timestamp"], "version": frame.sensors["version"],
+                          "count": len(readings), "readings": readings, "quality": quality,
+                          "smoothed_sensors": smoothed})
+
+
+# Nominal sensor noise from DeviceCatalog. Presence and power pass through untouched.
+SENSOR_NOISE = {"temperature": 0.45, "smoke": 0.35, "oxygen": 0.08, "humidity": 0.6,
+                "pressure": 1.2, "co2": 12.0, "gas_agent": 0.15, "airflow": 0.12,
+                "proximity": None, "power": None}
+
+
+@contextmanager
+def open_gateway(*, datacenter: tuple[str, int], token: str, tick_hz: float, timeout: float,
+                 verification_timeout: float, filter_readings: bool = True):
+    """Share one heartbeat and verification queue for the lifetime of an episode."""
+    gateway = Gateway(datacenter, token, tick_hz, timeout, verification_timeout, filter_readings)
+    heartbeat = Thread(target=gateway.heartbeat.run, name="plant-heartbeat")
+    verifier = Thread(target=gateway.verify_in_background, name="action-verifier")
+    heartbeat.start()
+    verifier.start()
+    try:
+        yield gateway.handle
+    finally:
+        gateway.heartbeat.stop()
+        heartbeat.join()
+        verifier.join()
+
+
+# Per-request entry point for identity adapters without episode lifecycle support.
 handle_agent_request = main

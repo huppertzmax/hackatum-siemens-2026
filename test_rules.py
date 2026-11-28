@@ -67,12 +67,17 @@ class RuleTest(unittest.TestCase):
     def test_sprinkler_on_de_energised_rack_passes(self):
         self.assertIsNone(evaluate(command("sprinkler", 1), view({"power": 0.08}, power_breaker=1.0)))
 
-    def test_gas_and_door_lock_with_people_present_are_blocked(self):
-        for kind in ("gas_pump", "door_lock"):
-            refusal = evaluate(command(kind, 1), view({"proximity": 0.99}))
-            self.assertEqual(refusal["status"], "blocked", kind)
-            self.assertIn("people detected in rack 4", refusal["reason"])
-            self.assertIn("alarm=1 and evac_light=1", refusal["reason"])
+    def test_gas_with_people_present_is_blocked(self):
+        refusal = evaluate(command("gas_pump", 1), view({"proximity": 0.99}))
+        self.assertEqual(refusal["status"], "blocked")
+        self.assertIn("people detected in rack 4", refusal["reason"])
+        self.assertIn("alarm=1 and evac_light=1", refusal["reason"])
+
+    def test_locking_is_always_blocked(self):
+        for presence, setpoint in ((0, 0), (0.99, 0), (0, 1)):
+            refusal = evaluate(command("door_lock", 1), view({"proximity": presence}, door_lock=setpoint))
+            self.assertEqual(refusal["status"], "blocked")
+            self.assertIn("prevents evacuation", refusal["reason"])
 
     def test_gas_in_an_empty_rack_passes(self):
         self.assertIsNone(evaluate(command("gas_pump", 1), view({"proximity": 0.0})))
