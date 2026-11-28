@@ -1,10 +1,12 @@
+from dataclasses import replace
 from gzip import compress
 from http.client import RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 import unittest
+from unittest.mock import patch
 
-from gateway import handle_agent_request
+from gateway import Response, handle_agent_request
 
 
 class Controller(BaseHTTPRequestHandler):
@@ -79,6 +81,27 @@ class GatewayTest(unittest.TestCase):
         with self.assertRaises(RemoteDisconnected):
             self.relay("/disconnect")
         self.assertEqual(len(self.controller.received), 1)
+
+    def test_sends_the_request_returned_by_processing(self):
+        original = b'{"value": 1}'
+        updated = b'{"value": 0, "source": "middleware"}'
+
+        def rewrite(request):
+            self.assertEqual((request.target, request.body), ("/original", original))
+            return replace(request, target="/processed?keep=1", body=updated)
+
+        with patch("gateway.process", side_effect=rewrite):
+            self.relay("/original", body=original)
+
+        target, headers, body = self.controller.received[0]
+        self.assertEqual((target, body), ("/processed?keep=1", updated))
+        self.assertIn(("Content-Length", str(len(updated))), headers)
+
+    def test_processing_can_reply_to_the_agent_directly(self):
+        blocked = Response(200, "OK", (("Content-Type", "application/json"),), b'{"status":"blocked"}')
+        with patch("gateway.process", return_value=blocked):
+            self.assertEqual(self.relay("/command"), blocked)
+        self.assertEqual(self.controller.received, [])
 
 
 if __name__ == "__main__":
