@@ -86,7 +86,7 @@ class GatewayTest(unittest.TestCase):
         original = b'{"value": 1}'
         updated = b'{"value": 0, "source": "middleware"}'
 
-        def rewrite(request):
+        def rewrite(request, plant):
             self.assertEqual((request.target, request.body), ("/original", original))
             return replace(request, target="/processed?keep=1", body=updated)
 
