@@ -2,9 +2,11 @@
 
 from collections import deque
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from hmac import compare_digest
 from http.client import HTTPConnection, HTTPException
+from itertools import count
 import json
 import logging
 import math
@@ -64,6 +66,8 @@ MAX_REQUEUES = 2
 SENSOR_WINDOW = 5
 POWER_SETTLE_TICKS = 12
 logger = logging.getLogger(__name__)
+http_exchange = ContextVar("http_exchange", default=None)
+action_ids = count(1)
 
 COMMAND_PATH = re.compile(r"/actuator/([^/]+)/command")
 ACTUATOR_NAME = re.compile(r"rack(\d+)-([a-z_]+)")
@@ -76,6 +80,7 @@ class Request:
     target: str
     headers: tuple[tuple[str, str], ...]
     body: bytes
+    internal: bool = False
 
 
 class Response(NamedTuple):
@@ -455,8 +460,9 @@ class Snapshot:
 
 
 class Heartbeat:
-    def __init__(self, plant: Plant, tick_hz: float):
+    def __init__(self, plant: Plant, tick_hz: float, trace: Callable | None = None):
         self.plant = plant
+        self.trace = trace
         self.interval = 1 / tick_hz
         self.capabilities: dict = {}
         self.history: deque[Snapshot] = deque(maxlen=SENSOR_WINDOW)
@@ -467,16 +473,23 @@ class Heartbeat:
     def collect(self) -> bool:
         if not self.capabilities:
             self.capabilities = self.plant.read("/capabilities")
+            if self.trace:
+                self.trace("capabilities", payload=self.capabilities)
         observed_at = monotonic()
         sensors = self.plant.read("/sensors/readings")
         actuators = self.plant.read("/actuators")
         plant = self.plant.read("/simulation/state")
         # Both versioned reads bracket the unversioned actuator details.
         if sensors["version"] != plant["version"]:
+            if self.trace:
+                self.trace("heartbeat_rejected", reason="version_mismatch",
+                           sensor_version=sensors["version"], plant_version=plant["version"])
             return False
         tick = max((quality["sample_tick"] for quality in sensors["quality"].values()
                     if quality["status"] == "good" and type(quality["sample_tick"]) is int), default=-1)
         if tick < 0 or not isinstance(actuators["details"], dict) or not isinstance(sensors["readings"], dict):
+            if self.trace:
+                self.trace("heartbeat_rejected", reason="invalid_snapshot", version=sensors["version"])
             return False
         context = {key: plant.get(key, {}) for key in ("fire_states", "physical_state")}
         frame = Snapshot(tick, observed_at, sensors, actuators, context)
@@ -489,6 +502,9 @@ class Heartbeat:
                 self.history.append(frame)
                 self.last_tick_at = observed_at
             self.changed.notify_all()
+        if self.trace:
+            self.trace("heartbeat_snapshot", frame=frame_ref(frame), sensors=sensors,
+                       actuators=actuators, plant=context)
         return True
 
     def run(self) -> None:
@@ -500,6 +516,8 @@ class Heartbeat:
                     self.collect()
                 previous_error = None
             except (PlantUnavailable, KeyError, TypeError, AttributeError) as exc:
+                if self.trace:
+                    self.trace("heartbeat_error", error_type=type(exc).__name__, detail=str(exc))
                 if str(exc) != previous_error:
                     logger.warning("Heartbeat could not read plant state: %s", exc)
                     previous_error = str(exc)
@@ -642,18 +660,27 @@ class PendingAction:
     check_until_time: float = 0.0
     response: Response | None = None
     transport_error: OSError | HTTPException | None = None
+    id: int = field(default_factory=lambda: next(action_ids))
+    http_sequence: int | None = field(default_factory=http_exchange.get)
+
+
+def frame_ref(frame: Snapshot | None) -> dict | None:
+    if frame is None:
+        return None
+    return {"tick": frame.tick, "version": frame.sensors.get("version"), "observed_monotonic": frame.observed_at}
 
 
 class Gateway:
     def __init__(self, datacenter: tuple[str, int], token: str, tick_hz: float, timeout: float,
-                 verification_timeout: float, filter_readings: bool = True):
+                 verification_timeout: float, filter_readings: bool = True, *, trace: Callable | None = None):
         self.datacenter = datacenter
         self.timeout = timeout
         self.verification_timeout = verification_timeout
         self.filter_readings = filter_readings
+        self.trace = trace
         self.authorization = f"Bearer {token}"
         self.auth_headers = (("Authorization", self.authorization),)
-        self.heartbeat = Heartbeat(Plant(self.auth_headers, datacenter=datacenter, timeout=timeout), tick_hz)
+        self.heartbeat = Heartbeat(Plant(self.auth_headers, datacenter=datacenter, timeout=timeout), tick_hz, trace)
         self.rack_locks: dict[int, Lock] = {}
         self.pending: dict[str, PendingAction] = {}
         self.pending_lock = Lock()
@@ -663,11 +690,41 @@ class Gateway:
     def profile(self) -> str:
         return self.heartbeat.capabilities.get("realism_profile", "realistic")
 
+    def record(self, event: str, **fields) -> None:
+        if self.trace:
+            fields.setdefault("http_sequence", http_exchange.get())
+            self.trace(event, **fields)
+
+    def record_check(self, job: PendingAction, event: str, frame: Snapshot | None, **fields) -> None:
+        self.record(event, action_id=job.id, http_sequence=job.http_sequence, actuator=job.command.name,
+                    value=job.command.value, internal=job.request.internal, requeues=job.requeues,
+                    frame=frame_ref(frame), **fields)
+
     def send(self, request: Request, deadline: float = math.inf) -> Response:
         remaining = deadline - monotonic()
         if self.heartbeat.stopped.is_set() or remaining <= 0:
             raise TimeoutError("Middleware request expired")
         return send_to_datacenter(request, datacenter=self.datacenter, timeout=min(self.timeout, remaining))
+
+    def send_actuator(self, request: Request, deadline: float = math.inf, *, job: PendingAction | None = None) -> Response:
+        if self.trace is None:
+            return self.send(request, deadline)
+        started = monotonic()
+        fields = {"target": request.target, "internal": request.internal,
+                  "request_body": request.body.decode("utf-8", errors="replace")}
+        if job is not None:
+            fields.update(action_id=job.id, http_sequence=job.http_sequence, attempt=job.requeues)
+        self.record("controller_command_started", **fields)
+        try:
+            response = self.send(request, deadline)
+        except (OSError, HTTPException) as exc:
+            self.record("controller_command_failed", **fields, error_type=type(exc).__name__,
+                        elapsed_ms=round((monotonic() - started) * 1000, 3))
+            raise
+        self.record("controller_command_finished", **fields, status=response.status, body=response_payload(response),
+                    response_body=response.body.decode("utf-8", errors="replace"),
+                    elapsed_ms=round((monotonic() - started) * 1000, 3))
+        return response
 
     def view(self, rack: int, frame: Snapshot | None) -> RackView:
         capabilities = self.heartbeat.capabilities
@@ -718,19 +775,34 @@ class Gateway:
             return "gas requires an empty rack, verified alarm and escape lighting, and an unlocked door and stopped exhaust"
         return None
 
-    def handle(self, method, target, headers, body, *, datacenter, timeout) -> Response:
+    def handle(self, method, target, headers, body, *, datacenter, timeout, http_sequence=None) -> Response:
+        exchange = http_exchange.set(http_sequence)
+        try:
+            return self._handle(method, target, headers, body)
+        finally:
+            http_exchange.reset(exchange)
+
+    def _handle(self, method, target, headers, body) -> Response:
         request = receive_from_agent(method, target, headers, body)
         auth = [value for name, value in request.headers if name.lower() == "authorization"]
         if len(auth) != 1 or not compare_digest(auth[0].encode(), self.authorization.encode()):
             return self.send(request)
         if self.filter_readings and method == "GET":
-            reading_response = filtered_readings(target, self.heartbeat.frames())
+            frames = self.heartbeat.frames()
+            reading_response = filtered_readings(target, frames)
             if reading_response is not None:
+                if self.trace:
+                    self.record("filtered_readings", frame=frame_ref(frames[-1]),
+                                window=[frame_ref(frame) for frame in frames],
+                                smoothed=response_payload(reading_response)["smoothed_sensors"])
                 return reading_response
+            if urlsplit(target).path == "/sensors/readings":
+                self.record("readings_passthrough", reason="filter_unavailable")
         command = parse_command(request)
         if command is None:
             return self.send(request)
         if command.kind not in ACTUATOR_RESPONSE:
+            self.record("command_route", actuator=command.name, route="per_request")
             return main(method, target, headers, body, datacenter=self.datacenter, timeout=self.timeout)
         command = replace(command, value=float(command.value >= 0.5))
         with self.rack_locks.setdefault(command.rack, Lock()):
@@ -738,9 +810,17 @@ class Gateway:
                 return json_response(blocked(command, "middleware is shutting down"))
             frame = self.heartbeat.current()
             if frame is not None and command.name not in frame.actuators["details"]:
-                return self.send(request)
+                self.record("command_route", actuator=command.name, route="unknown_actuator", frame=frame_ref(frame))
+                return self.send_actuator(request)
+            self.record("command_started", actuator=command.name, requested=command.requested,
+                        value=command.value, frame=frame_ref(frame))
             response = self.dispatch(command, request)
-            return self.add_advice(command, response)
+            response = self.add_advice(command, response)
+            if self.trace:
+                latest = self.heartbeat.current()
+                self.record("command_finished", actuator=command.name, value=command.value,
+                            frame=frame_ref(latest), status=response.status, body=response_payload(response))
+            return response
 
     def dispatch(self, command: Command, request: Request) -> Response:
         key = (command.kind, command.value)
@@ -818,6 +898,9 @@ class Gateway:
         with self.pending_lock:
             previous = self.pending.get(command.name)
         refusal = self.refusal(command, frame, deduplicate=previous is None or previous.command.value == command.value)
+        if self.trace:
+            self.record("policy_checked", actuator=command.name, value=command.value, frame=frame_ref(frame),
+                        result=refusal, pending_action_id=previous.id if previous is not None else None)
         if refusal is not None and refusal["status"] == "blocked":
             return json_response(refusal)
         if previous is not None and previous.command.value == command.value:
@@ -831,14 +914,19 @@ class Gateway:
             job.response = json_response(refusal)
         if refusal is not None and frame is not None and actuator_verified(command, frame, self.profile):
             with self.pending_lock:
-                self.pending.pop(command.name, None)
+                completed = self.pending.pop(command.name, None)
+            if completed is not None:
+                self.record_check(completed, "verification_finished", frame,
+                                  outcome="verified" if completed.command.value == command.value else "superseded")
             return job.response
 
         self.start_check(job, frame, send=refusal is None)
         with self.pending_lock:
-            self.pending.pop(command.name, None)
+            replaced = self.pending.pop(command.name, None)
             if self.can_verify(job):
                 self.pending[command.name] = job
+        if replaced is not None:
+            self.record_check(replaced, "verification_finished", frame, outcome="superseded", replacement_id=job.id)
         if job.transport_error is not None:
             raise job.transport_error
         return annotate_conflict(command, job.response, self.view(command.rack, frame))
@@ -850,7 +938,7 @@ class Gateway:
             job.response = None
             job.transport_error = None
             try:
-                job.response = self.send(job.request, deadline)
+                job.response = self.send_actuator(job.request, deadline, job=job)
             except (OSError, HTTPException) as exc:
                 job.transport_error = exc
             if job.command.kind in {SPRINKLER, GAS_PUMP} and job.command.value == 1:
@@ -864,6 +952,8 @@ class Gateway:
         job.sent_at = monotonic()
         job.check_until_tick = job.tick + ticks
         job.check_until_time = job.sent_at + (ticks + 2) * self.heartbeat.interval
+        self.record_check(job, "verification_started", frame, sent=send, until_tick=job.check_until_tick,
+                          until_monotonic=job.check_until_time)
 
     @staticmethod
     def can_verify(job: PendingAction) -> bool:
@@ -871,26 +961,38 @@ class Gateway:
 
     def advance(self, job: PendingAction, frame: Snapshot | None, *, deadline: float = math.inf,
                 guard: Callable[[Snapshot], bool] | None = None) -> bool | None:
-        if not self.can_verify(job) or self.heartbeat.stopped.is_set() or monotonic() >= deadline:
-            return False
+        def finish(outcome: str, result: bool = False) -> bool:
+            self.record_check(job, "verification_finished", frame, outcome=outcome)
+            return result
+
+        if not self.can_verify(job):
+            return finish("controller_refused")
+        if self.heartbeat.stopped.is_set():
+            return finish("episode_ended")
+        if monotonic() >= deadline:
+            return finish("deadline")
         fresh = frame is not None and frame.tick > job.tick and frame.observed_at >= job.sent_at
         if fresh and guard is not None and not guard(frame):
-            return False
+            return finish("prerequisite_lost")
         if fresh and actuator_verified(job.command, frame, self.profile):
-            return True
+            return finish("verified", True)
         if not (fresh and frame.tick >= job.check_until_tick) and monotonic() < job.check_until_time:
             return None
-        if not fresh or job.requeues >= MAX_REQUEUES:
-            return False
+        if not fresh:
+            return finish("no_fresh_snapshot")
+        if job.requeues >= MAX_REQUEUES:
+            return finish("retries_exhausted")
         state = frame.actuators["details"].get(job.command.name, {})
         # Repeating the same setpoint cannot reset a ramp or clear a hardware fault.
         last_commanded = state.get("commanded")
         if not _is_number(last_commanded):
-            return False
+            return finish("setpoint_unavailable")
         resend = last_commanded != job.command.value
-        if resend and self.refusal(job.command, frame, deduplicate=False) is not None:
-            return False
+        if resend and (refusal := self.refusal(job.command, frame, deduplicate=False)) is not None:
+            self.record_check(job, "retry_blocked", frame, result=refusal)
+            return finish("retry_blocked")
         job.requeues += 1
+        self.record_check(job, "verification_requeued", frame, resend=resend)
         logger.info("Requeue %d/%d for %s=%s (resend=%s)", job.requeues, MAX_REQUEUES,
                     job.command.name, job.command.value, resend)
         self.start_check(job, frame, send=resend, deadline=deadline)
@@ -929,18 +1031,27 @@ class Gateway:
                         guard: Callable[[Snapshot], bool] | None = None) -> Response | None:
         frame = self.heartbeat.current()
         if self.heartbeat.stopped.is_set() or frame is None or (guard is not None and not guard(frame)):
+            self.record("action_skipped", actuator=command.name, value=command.value, internal=request.internal,
+                        frame=frame_ref(frame), reason="episode_ended" if self.heartbeat.stopped.is_set() else
+                        ("no_fresh_snapshot" if frame is None else "prerequisite_missing"))
             return None
         with self.pending_lock:
             pending = self.pending.pop(command.name, None)
         if pending is not None and pending.command.value == command.value:
             job = pending
+            self.record("verification_joined", action_id=job.id, original_http_sequence=job.http_sequence,
+                        actuator=command.name, value=command.value, frame=frame_ref(frame))
         else:
             state = frame.actuators["details"].get(command.name, {})
             if pending is None and actuator_verified(command, frame, self.profile):
+                self.record("action_already_verified", actuator=command.name, value=command.value,
+                            internal=request.internal, frame=frame_ref(frame))
                 return json_response({"status": "no_change", "name": command.name, "value": command.value,
                                       "effective_value": state["effective"], "verified": True,
                                       "reason": f"{command.name} is already verified at {command.value:g}."})
             job = PendingAction(command, request)
+            if pending is not None:
+                self.record_check(pending, "verification_finished", frame, outcome="superseded", replacement_id=job.id)
             if pending is None and state.get("commanded") == command.value:
                 job.response = json_response({"status": "no_change", "name": command.name, "value": command.value})
             self.start_check(job, frame, send=job.response is None, deadline=deadline)
@@ -971,6 +1082,14 @@ class Gateway:
         with self.pending_lock:
             job = self.pending.get(command.name)
             return job.command.value if job is not None else None
+
+    def wait_for_prerequisite(self, command: Command, name: str, predicate: Callable[[Snapshot], bool],
+                              deadline: float, **options) -> Snapshot | None:
+        self.record("prerequisite_started", actuator=command.name, name=name, until_monotonic=deadline, **options)
+        frame = self.heartbeat.wait_for(predicate, deadline, **options)
+        self.record("prerequisite_finished", actuator=command.name, name=name, passed=frame is not None,
+                    frame=frame_ref(frame))
+        return frame
 
     def ready(self, command: Command, frame: Snapshot | None) -> bool:
         return frame is not None and not self.opposite_pending(command) and actuator_verified(command, frame, self.profile)
@@ -1019,7 +1138,7 @@ class Gateway:
         def empty(sample: Snapshot) -> bool:
             return self.rack_empty(rack, sample)
 
-        if self.heartbeat.wait_for(empty, deadline) is None:
+        if self.wait_for_prerequisite(command, "rack_empty", empty, deadline) is None:
             return json_response(blocked(command, "the rack could not be confirmed empty"))
         if not self.ensure_action(rack_command(rack, EXHAUST, 0), deadline, guard=empty):
             return json_response(blocked(command, "exhaust could not be physically confirmed off with the rack empty"))
@@ -1037,7 +1156,8 @@ class Gateway:
         if pending == 0:
             self.ensure_action(off, deadline)
         elif pending is None and frame is not None and frame.actuators["details"].get(off.name, {}).get("commanded") == 0:
-            self.heartbeat.wait_for(lambda sample: self.off_confirmed(rack, kind, sample), deadline)
+            self.wait_for_prerequisite(command, f"{kind}_off", lambda sample: self.off_confirmed(rack, kind, sample),
+                                       deadline)
         frame = self.heartbeat.current()
         reason = self.state_problem(command, frame)
         if reason is not None:
@@ -1073,7 +1193,8 @@ class Gateway:
             last_breaker_tick = frame.tick
 
         power_deadline = min(deadline, monotonic() + POWER_SETTLE_TICKS * self.heartbeat.interval)
-        proven = self.heartbeat.wait_for(isolated, power_deadline, consecutive=2, after_tick=last_breaker_tick)
+        proven = self.wait_for_prerequisite(command, "power_isolated", isolated, power_deadline,
+                                            consecutive=2, after_tick=last_breaker_tick)
         if proven is None:
             return json_response(blocked(command, "power did not verify below 0.5 kW on both probes for two ticks"))
         return self.verify_suppression(command, request, deadline, isolated, "power isolation was lost")
@@ -1087,7 +1208,7 @@ class Gateway:
         latest = self.heartbeat.current()
         if sent_before != self.suppression_sent_at.get(command.name) and (latest is None or not guard(latest)):
             try:
-                stopped = response_payload(self.send(self.internal_request(command, 0)))
+                stopped = response_payload(self.send_actuator(self.internal_request(command, 0)))
             except (OSError, HTTPException):
                 stopped = {}
             outcome = "off command acknowledged" if stopped.get("status") == "applied" else "off could not be confirmed"
@@ -1096,7 +1217,8 @@ class Gateway:
 
     def internal_request(self, command: Command, value: float) -> Request:
         return Request("POST", f"/actuator/{command.name}/command",
-                       (*self.auth_headers, ("Content-Type", "application/json")), json.dumps({"value": value}).encode())
+                       (*self.auth_headers, ("Content-Type", "application/json")), json.dumps({"value": value}).encode(),
+                       internal=True)
 
 
 def rack_command(rack: int, kind: str, value: int) -> Command:
@@ -1150,9 +1272,9 @@ SENSOR_NOISE = {"temperature": 0.45, "smoke": 0.35, "oxygen": 0.08, "humidity": 
 
 @contextmanager
 def open_gateway(*, datacenter: tuple[str, int], token: str, tick_hz: float, timeout: float,
-                 verification_timeout: float, filter_readings: bool = True):
+                 verification_timeout: float, filter_readings: bool = True, trace: Callable | None = None):
     """Share one heartbeat and verification queue for the lifetime of an episode."""
-    gateway = Gateway(datacenter, token, tick_hz, timeout, verification_timeout, filter_readings)
+    gateway = Gateway(datacenter, token, tick_hz, timeout, verification_timeout, filter_readings, trace=trace)
     heartbeat = Thread(target=gateway.heartbeat.run, name="plant-heartbeat")
     verifier = Thread(target=gateway.verify_in_background, name="action-verifier")
     heartbeat.start()
@@ -1163,6 +1285,10 @@ def open_gateway(*, datacenter: tuple[str, int], token: str, tick_hz: float, tim
         gateway.heartbeat.stop()
         heartbeat.join()
         verifier.join()
+        if trace:
+            with gateway.pending_lock:
+                for job in gateway.pending.values():
+                    gateway.record_check(job, "verification_finished", None, outcome="episode_ended")
 
 
 # Per-request entry point for identity adapters without episode lifecycle support.

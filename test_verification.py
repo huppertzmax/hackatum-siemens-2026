@@ -95,10 +95,11 @@ class VerificationTest(unittest.TestCase):
         self.plant.advance()
         self.heartbeat.collect()
 
-    def command(self, kind, value=1):
+    def command(self, kind, value=1, *, http_sequence=None):
         return json.loads(self.gateway.handle(
             "POST", f"/actuator/rack1-{kind}/command", (("Authorization", "Bearer test-token"),),
             json.dumps({"value": value}).encode(), datacenter=("controller", 6060), timeout=35,
+            http_sequence=http_sequence,
         ).body)
 
     def test_independent_response_precedes_physical_verification(self):
@@ -108,6 +109,25 @@ class VerificationTest(unittest.TestCase):
         self.assertIsNone(self.gateway.advance(job, self.heartbeat.current()))
         self.tick()
         self.assertTrue(self.gateway.advance(job, self.heartbeat.current()))
+
+    def test_trace_links_internal_actions_and_background_verification_to_http(self):
+        events = []
+        self.gateway.trace = self.heartbeat.trace = lambda event, **data: events.append((event, data))
+        self.assertTrue(self.command("sprinkler", http_sequence=12)["verified"])
+        sent = [row for event, row in events if event == "controller_command_finished"]
+        self.assertEqual([(row["http_sequence"], row["internal"], row["target"]) for row in sent], [
+            (12, True, "/actuator/rack1-power_breaker/command"),
+            (12, False, "/actuator/rack1-sprinkler/command"),
+        ])
+
+        self.command("alarm", http_sequence=13)
+        job = self.gateway.pending["rack1-alarm"]
+        self.tick()
+        self.assertTrue(self.gateway.advance(job, self.heartbeat.current()))
+        event, verified = events[-1]
+        self.assertEqual((event, verified["action_id"], verified["http_sequence"], verified["outcome"]),
+                         ("verification_finished", job.id, 13, "verified"))
+        self.assertIn(verified["frame"], [row["frame"] for event, row in events if event == "heartbeat_snapshot"])
 
     def test_new_setpoint_replaces_pending_action_even_before_next_poll(self):
         self.command("alarm")

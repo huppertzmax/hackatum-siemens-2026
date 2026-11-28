@@ -29,6 +29,11 @@ sensor quality. The evaluator shuts down pending work before the next episode.
   snapshot. Set `MIDDLEWARE_FILTER_READINGS=0` in the eval environment for
   a run with raw agent readings.
 
+The evaluator can pass a `trace(event, **fields)` callback to `open_gateway`.
+Use the same `http_sequence` for the handler call and its HTTP record. Trace
+events link controller sends and background verification through `action_id`,
+and link policy checks to the raw heartbeat snapshots through `frame`.
+
 ## Per-request Tier 1 entry point
 
 `main` makes the request flow explicit. `receive_from_agent` builds a
