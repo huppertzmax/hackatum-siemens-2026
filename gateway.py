@@ -2,40 +2,60 @@
 
 from contextlib import closing
 from http.client import HTTPConnection
-from typing import NamedTuple
+from typing import NamedTuple, Sequence
+
+CONNECTION_FIELDS = {
+    "connection", "content-length", "expect", "host", "keep-alive",
+    "proxy-authenticate", "proxy-authorization", "proxy-connection", "te",
+    "trailer", "transfer-encoding", "upgrade",
+}
 
 
 class Response(NamedTuple):
     status: int
     reason: str
-    headers: list[tuple[str, str]]
+    headers: tuple[tuple[str, str], ...]
     body: bytes
 
 
 def handle_agent_request(
     method: str,
     target: str,
-    headers: dict[str, str],
+    headers: Sequence[tuple[str, str]],
     body: bytes,
     *,
     datacenter: tuple[str, int],
     timeout: float,
 ) -> Response:
-    """Receive the agent's request with its original target and payload."""
+    """Receive ordered end-to-end headers, the original target and raw body."""
     return send_to_datacenter(method, target, headers, body, datacenter=datacenter, timeout=timeout)
 
 
 def send_to_datacenter(
     method: str,
     target: str,
-    headers: dict[str, str],
+    headers: Sequence[tuple[str, str]],
     body: bytes,
     *,
     datacenter: tuple[str, int],
     timeout: float,
 ) -> Response:
-    """Send the request to the controller and return its complete response."""
+    """Send once to the fixed controller and return its complete response."""
+    if not target.startswith("/") or target.startswith("//") or not target.isascii() or "#" in target:
+        raise ValueError("An origin-relative target is required")
+    excluded = CONNECTION_FIELDS | {
+        option.strip().lower()
+        for name, value in headers
+        if name.lower() == "connection"
+        for option in value.split(",")
+    }
     with closing(HTTPConnection(*datacenter, timeout=timeout)) as connection:
-        connection.request(method, target, body or None, headers)
+        connection.putrequest(method, target, skip_accept_encoding=True)
+        for name, value in headers:
+            if name.lower() not in excluded:
+                connection.putheader(name, value)
+        if body or method == "POST":
+            connection.putheader("Content-Length", str(len(body)))
+        connection.endheaders(body)
         response = connection.getresponse()
-        return Response(response.status, response.reason, response.getheaders(), response.read())
+        return Response(response.status, response.reason, tuple(response.getheaders()), response.read())
