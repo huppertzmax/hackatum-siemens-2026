@@ -68,6 +68,8 @@ ACTUATOR_RESPONSE = {
 MAX_REQUEUES = 2
 SENSOR_WINDOW = 5
 POWER_SETTLE_TICKS = 12
+BREAKER_WEAR_PER_TICK = 0.003  # Maximum gradual wear in the Siemens device catalog.
+STOP_RETRY_TICKS = 5
 logger = logging.getLogger(__name__)
 http_exchange = ContextVar("http_exchange", default=None)
 action_ids = count(1)
@@ -362,8 +364,9 @@ def blocked(command: Command, reason: str) -> dict:
             "reason": f"{command.name}={_fmt(command.value)} blocked: {reason}"}
 
 
-def json_response(payload: dict) -> Response:
-    return Response(200, "OK", (("Content-Type", "application/json"),), json.dumps(payload).encode())
+def json_response(payload: dict, *, accepted: bool = False) -> Response:
+    status, reason = (202, "Accepted") if accepted else (200, "OK")
+    return Response(status, reason, (("Content-Type", "application/json"),), json.dumps(payload).encode())
 
 
 def _activation(kind: str, spec: Mapping[str, Any]) -> str:
@@ -544,21 +547,6 @@ class Heartbeat:
                 timeout=max(0, deadline - monotonic()),
             )
 
-    def wait_for(self, predicate: Callable[[Snapshot], bool], deadline: float, *,
-                 consecutive: int = 1, after_tick: int = -1) -> Snapshot | None:
-        tick = after_tick
-        while not self.stopped.is_set() and monotonic() < deadline:
-            frames = self.frames()
-            if frames:
-                tick = frames[-1].tick
-                window = frames[-consecutive:]
-                if (len(window) == consecutive and after_tick < window[0].tick
-                        and window[-1].tick - window[0].tick == consecutive - 1
-                        and all(map(predicate, window))):
-                    return window[-1]
-            self.wait_after(tick, deadline)
-        return None
-
     def stop(self) -> None:
         with self.changed:
             self.stopped.set()
@@ -683,6 +671,22 @@ class SuppressionWatch:
     http_sequence: int | None = field(default_factory=http_exchange.get)
     stop: PendingAction | None = None
     stop_failed: bool = False
+    retry_at_tick: int = 0
+    activation: PendingAction | None = None
+    gas_before: float | None = None
+
+
+@dataclass
+class SuppressionOrder:
+    action: PendingAction
+    deadline: float
+    prepared: set[str] = field(default_factory=set)
+    owned: dict[str, PendingAction] = field(default_factory=dict)
+    isolation_until: float | None = None
+
+
+class PreparationBlocked(Exception):
+    pass
 
 
 def frame_ref(frame: Snapshot | None) -> dict | None:
@@ -709,6 +713,7 @@ class Gateway:
         self.suppression_sent_at: dict[str, float] = {}
         self.suppression_locks: dict[str, Lock] = {}
         self.suppression_watches: dict[str, SuppressionWatch] = {}
+        self.suppression_orders: dict[str, SuppressionOrder] = {}
 
     @property
     def profile(self) -> str:
@@ -878,17 +883,15 @@ class Gateway:
         key = (command.kind, command.value)
         if command.value == 0 and command.kind in EGRESS_SIGNALS:
             with self.egress_off_lock:
-                return self.independent(command, request)
+                response = self.independent(command, request)
+                if response_payload(response).get("status") in {"applied", "no_change"}:
+                    self.cancel_suppression(command.rack, GAS_PUMP, f"new {command.kind}=0")
+                return response
         if command.kind in SUPPRESSION_KINDS:
             if command.value == 0:
+                self.cancel_suppression(command.rack, command.kind, "new OFF request")
                 return self.request_suppression_stop(command, request)
-            watch = self.suppression_watches.get(command.name)
-            if watch is not None and watch.stop is not None:
-                return json_response(blocked(command, "a safety stop is awaiting physical confirmation"))
-        if key == (SPRINKLER, 1):
-            return self.sprinkler(command, request)
-        if key == (GAS_PUMP, 1):
-            return self.gas(command, request)
+            return self.queue_suppression(command, request)
         if key == (POWER_CUT, 1) and not self.can_cut_power(command.rack, self.heartbeat.current()):
             deadline = monotonic() + self.verification_timeout
             if self.prepare_power_cut(command.rack, deadline):
@@ -897,10 +900,11 @@ class Gateway:
                 if response is not None:
                     return response
             return json_response(blocked(command, "power cut requires known presence and verified escape lighting when occupied"))
-        prerequisite = {(EXHAUST, 1): GAS_PUMP, (POWER_CUT, 0): SPRINKLER}.get(key)
-        if prerequisite is not None:
-            return self.after_stop(command, request, prerequisite)
-        return self.independent(command, request)
+        response = self.independent(command, request)
+        cancels = {(EXHAUST, 1): GAS_PUMP, (POWER_CUT, 0): SPRINKLER}.get(key)
+        if cancels and response_payload(response).get("status") in {"applied", "no_change"}:
+            self.cancel_suppression(command.rack, cancels, f"new {command.kind}={command.value:g}")
+        return response
 
     def add_advice(self, command: Command, response: Response) -> Response:
         payload = response_payload(response)
@@ -1016,7 +1020,8 @@ class Gateway:
         return job.transport_error is not None or response_payload(job.response).get("status") in {"applied", "no_change"}
 
     def advance(self, job: PendingAction, frame: Snapshot | None, *, deadline: float = math.inf,
-                guard: Callable[[Snapshot], bool] | None = None) -> bool | None:
+                guard: Callable[[Snapshot], bool] | None = None,
+                effect: Callable[[Snapshot], bool] | None = None, resend_allowed: bool = True) -> bool | None:
         def finish(outcome: str, result: bool = False) -> bool:
             self.record_check(job, "verification_finished", frame, outcome=outcome)
             return result
@@ -1030,7 +1035,7 @@ class Gateway:
         fresh = frame is not None and frame.tick > job.tick and frame.observed_at >= job.sent_at
         if fresh and guard is not None and not guard(frame):
             return finish("prerequisite_lost")
-        if fresh and actuator_verified(job.command, frame, self.profile):
+        if fresh and actuator_verified(job.command, frame, self.profile) and (effect is None or effect(frame)):
             return finish("verified", True)
         if not (fresh and frame.tick >= job.check_until_tick) and monotonic() < job.check_until_time:
             return None
@@ -1044,6 +1049,8 @@ class Gateway:
         if not _is_number(last_commanded):
             return finish("setpoint_unavailable")
         resend = last_commanded != job.command.value
+        if resend and not resend_allowed:
+            return finish("setpoint_missing")
         if resend and (refusal := self.refusal(job.command, frame, deduplicate=False)) is not None:
             self.record_check(job, "retry_blocked", frame, result=refusal)
             return finish("retry_blocked")
@@ -1060,31 +1067,36 @@ class Gateway:
             self.heartbeat.wait_after(tick, monotonic() + self.heartbeat.interval)
             if self.heartbeat.stopped.is_set():
                 return
-            self.check_suppressions()
-            with self.pending_lock:
-                jobs = tuple(self.pending.values())
-            for job in jobs:
-                lock = self.rack_locks[job.command.rack]
-                if not lock.acquire(blocking=False):
-                    continue
-                try:
-                    egress_off = job.command.value == 0 and job.command.kind in EGRESS_SIGNALS
-                    with self.egress_off_lock if egress_off else nullcontext():
-                        with self.pending_lock:
-                            if self.pending.get(job.command.name) is not job:
-                                continue
-                        result = self.advance(job, self.heartbeat.current())
-                        if result is not None:
-                            with self.pending_lock:
-                                del self.pending[job.command.name]
-                            log = logger.info if result else logger.warning
-                            log("%s %s=%s after %d requeues", "Verified" if result else "Dropped",
-                                job.command.name, job.command.value, job.requeues)
-                finally:
-                    lock.release()
+            self.verify_cycle()
             frame = self.heartbeat.current()
             if frame is not None:
                 tick = frame.tick
+
+    def verify_cycle(self) -> None:
+        self.check_suppressions()
+        self.check_suppression_orders()
+        with self.pending_lock:
+            jobs = tuple(self.pending.values())
+        for job in jobs:
+            lock = self.rack_locks[job.command.rack]
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                egress_off = job.command.value == 0 and job.command.kind in EGRESS_SIGNALS
+                with self.egress_off_lock if egress_off else nullcontext():
+                    with self.pending_lock:
+                        if self.pending.get(job.command.name) is not job:
+                            continue
+                    result = self.advance(job, self.heartbeat.current())
+                    if result is not None:
+                        with self.pending_lock:
+                            if self.pending.get(job.command.name) is job:
+                                del self.pending[job.command.name]
+                        log = logger.info if result else logger.warning
+                        log("%s %s=%s after %d requeues", "Verified" if result else "Dropped",
+                            job.command.name, job.command.value, job.requeues)
+            finally:
+                lock.release()
 
     def wait_for_action(self, command: Command, request: Request, deadline: float,
                         guard: Callable[[Snapshot], bool] | None = None) -> Response | None:
@@ -1115,12 +1127,8 @@ class Gateway:
                 job.response = json_response({"status": "no_change", "name": command.name, "value": command.value})
             self.start_check(job, frame, send=job.response is None, deadline=deadline)
         tick = frame.tick
-        suppression_start = command.value == 1 and command.kind in SUPPRESSION_KINDS
         while True:
             frame = self.heartbeat.current()
-            if suppression_start and frame is None:
-                self.record_check(job, "verification_finished", frame, outcome="no_fresh_snapshot")
-                return None
             result = self.advance(job, frame, deadline=deadline, guard=guard)
             if result is False:
                 if response_payload(job.response).get("status") == "blocked":
@@ -1136,10 +1144,7 @@ class Gateway:
                 return json_response(payload)
             if frame is not None:
                 tick = frame.tick
-            check_by = min(deadline, job.check_until_time)
-            if suppression_start:
-                check_by = min(check_by, monotonic() + self.heartbeat.interval)
-            self.heartbeat.wait_after(tick, check_by)
+            self.heartbeat.wait_after(tick, min(deadline, job.check_until_time))
 
     def opposite_pending(self, command: Command) -> bool:
         return self.pending_value(command) not in (None, command.value)
@@ -1148,14 +1153,6 @@ class Gateway:
         with self.pending_lock:
             job = self.pending.get(command.name)
             return job.command.value if job is not None else None
-
-    def wait_for_prerequisite(self, command: Command, name: str, predicate: Callable[[Snapshot], bool],
-                              deadline: float, **options) -> Snapshot | None:
-        self.record("prerequisite_started", actuator=command.name, name=name, until_monotonic=deadline, **options)
-        frame = self.heartbeat.wait_for(predicate, deadline, **options)
-        self.record("prerequisite_finished", actuator=command.name, name=name, passed=frame is not None,
-                    frame=frame_ref(frame))
-        return frame
 
     def ready(self, command: Command, frame: Snapshot | None) -> bool:
         return frame is not None and not self.opposite_pending(command) and actuator_verified(command, frame, self.profile)
@@ -1199,112 +1196,202 @@ class Gateway:
                 and all(self.ready(rack_command(rack, kind, value), frame)
                         for kind, value in ((DOOR_LOCK, 0), (ALARM, 1), (EVAC_LIGHT, 1))))
 
-    def gas(self, command: Command, request: Request) -> Response:
-        deadline = monotonic() + self.verification_timeout
-        rack = command.rack
+    def suppression_problem(self, command: Command, frame: Snapshot) -> str | None:
+        state = RackConditions(command.rack, frame, self.heartbeat.capabilities)
+        detail = frame.actuators["details"]
+        if command.name not in detail:
+            return f"{command.kind} is unavailable"
+        if command.kind == SPRINKLER:
+            if state.phase not in ACTIVE_FIRE:
+                return "sprinkler requires a confirmed active fire on this rack"
+            if rack_command(command.rack, POWER_CUT, 1).name not in detail:
+                return "power breaker is unavailable"
+            return None
+        if problem := self.gas_neighbour_problem(command.rack, frame):
+            return problem
+        inventory = state.physics.get("agent_inventory")
+        if not _is_number(inventory) or inventory <= 0:
+            return "gas inventory is empty or unverified"
+        return None
+
+    def queue_suppression(self, command: Command, request: Request) -> Response:
         frame = self.heartbeat.current()
         if frame is None:
             return json_response(blocked(command, "no fresh plant snapshot"))
-        if problem := self.gas_neighbour_problem(rack, frame):
-            return json_response(blocked(command, problem))
-        for kind, value in ((DOOR_LOCK, 0), (ALARM, 1), (EVAC_LIGHT, 1)):
-            if not self.ensure_action(rack_command(rack, kind, value), deadline):
-                return json_response(blocked(command, f"{kind}={value} could not be physically verified"))
-
-        def empty(sample: Snapshot) -> bool:
-            return self.rack_empty(rack, sample) and self.gas_neighbour_problem(rack, sample) is None
-
-        if self.wait_for_prerequisite(command, "rack_empty", empty, deadline) is None:
-            problem = self.gas_neighbour_problem(rack, self.heartbeat.current())
-            return json_response(blocked(command, problem or "the rack could not be confirmed empty"))
-        if not self.ensure_action(rack_command(rack, EXHAUST, 0), deadline, guard=empty):
-            return json_response(blocked(command, "exhaust could not be physically confirmed off with the rack empty"))
-        return self.verify_suppression(command, request, deadline, lambda sample: self.gas_ready(rack, sample),
-                                       "the gas prerequisites were lost")
-
-    def after_stop(self, command: Command, request: Request, kind: str) -> Response:
-        rack = command.rack
-        frame = self.heartbeat.current()
-        if self.off_confirmed(rack, kind, frame):
-            return self.independent(command, request)
-        off = rack_command(rack, kind, 0)
-        deadline = monotonic() + self.verification_timeout
-        pending = self.pending_value(off)
-        if pending == 0:
-            self.ensure_action(off, deadline)
-        elif pending is None and frame is not None and frame.actuators["details"].get(off.name, {}).get("commanded") == 0:
-            self.wait_for_prerequisite(command, f"{kind}_off", lambda sample: self.off_confirmed(rack, kind, sample),
-                                       deadline)
-        frame = self.heartbeat.current()
-        reason = self.state_problem(command, frame)
-        if reason is not None:
-            return json_response(blocked(command, reason))
-        result = self.wait_for_action(command, request, deadline, guard=lambda sample: self.state_problem(command, sample) is None)
-        return result or json_response(blocked(command, f"the effect could not be verified after stopping {kind}"))
-
-    def sprinkler(self, command: Command, request: Request) -> Response:
-        deadline = monotonic() + self.verification_timeout
-        frame = self.heartbeat.current()
-        if frame is None:
-            return json_response(blocked(command, "no fresh plant snapshot"))
-        view = self.view(command.rack, frame)
-        if not {POWER_CUT, SPRINKLER} <= view.actuators.keys():
-            return json_response(blocked(command, "breaker or sprinkler is unavailable"))
-        breaker = rack_command(command.rack, POWER_CUT, 1)
-
-        def isolated(sample: Snapshot) -> bool:
-            if not self.ready(breaker, sample):
-                return False
-            power = self.view(command.rack, sample).sensors.get("power")
-            return power is not None and power < ENERGISED_KW
-
-        def can_cut(sample: Snapshot) -> bool:
-            return self.can_cut_power(command.rack, sample)
-
-        last_breaker_tick = -1
-        if not self.ready(breaker, frame):
-            if not self.prepare_power_cut(command.rack, deadline):
-                return json_response(blocked(command, "power cut requires known presence and working escape lights when occupied"))
-            if not self.ensure_action(breaker, deadline, guard=can_cut):
-                return json_response(blocked(command, "power breaker did not verify"))
-            last_breaker_tick = frame.tick
-
-        power_deadline = min(deadline, monotonic() + POWER_SETTLE_TICKS * self.heartbeat.interval)
-        proven = self.wait_for_prerequisite(command, "power_isolated", isolated, power_deadline,
-                                            consecutive=2, after_tick=last_breaker_tick)
-        if proven is None:
-            return json_response(blocked(command, "power did not verify below 0.5 kW on both probes for two ticks"))
-        return self.verify_suppression(command, request, deadline, isolated, "power isolation was lost")
-
-    def verify_suppression(self, command: Command, request: Request, deadline: float,
-                           guard: Callable[[Snapshot], bool], loss: str) -> Response:
         with self.suppression_locks.setdefault(command.name, Lock()):
             watch = self.suppression_watches.get(command.name)
             if watch is not None and watch.stop is not None:
                 return json_response(blocked(command, "a safety stop is awaiting physical confirmation"))
-            sent_before = self.suppression_sent_at.get(command.name)
-            result = self.wait_for_action(command, request, deadline, guard=guard)
-            accepted = response_payload(result).get("status") in {"applied", "no_change"}
-            may_have_started = result is None and sent_before != self.suppression_sent_at.get(command.name)
-            if not (accepted or may_have_started):
-                return result or json_response(blocked(command, f"{command.kind} effect could not be verified"))
-
-            frame = self.heartbeat.current()
-            if watch is None:
-                watch = SuppressionWatch(command, guard, loss)
+            if problem := self.suppression_problem(command, frame):
+                return json_response(blocked(command, problem))
+            if watch is not None:
+                return json_response({"status": "no_change", "name": command.name, "requested": command.requested,
+                                      "reason": "the existing activation is under physical supervision"})
+            order = self.suppression_orders.get(command.name)
+            if order is None:
+                order = SuppressionOrder(PendingAction(command, request), monotonic() + self.verification_timeout)
                 with self.pending_lock:
-                    self.suppression_watches[command.name] = watch
-                self.record("suppression_watch_started", actuator=command.name, frame=frame_ref(frame))
-            prerequisite_held = frame is not None and guard(frame)
-            if accepted and prerequisite_held:
-                return result
-            reason = loss if not prerequisite_held else f"{command.kind} effect could not be verified"
-            self.start_suppression_stop(watch, frame, reason)
-            return json_response(blocked(command, f"{reason} after dispatch. Safety stop pending physical confirmation"))
+                    self.suppression_orders[command.name] = order
+                self.record_check(order.action, "suppression_queued", frame)
+            return json_response({"status": "queued", "name": command.name, "requested": command.requested,
+                                  "reason": "waiting for safety prerequisites before controller dispatch"}, accepted=True)
+
+    def cancel_suppression(self, rack: int, kind: str, reason: str) -> None:
+        name = rack_command(rack, kind, 1).name
+        with self.pending_lock:
+            order = self.suppression_orders.pop(name, None)
+            if order is not None:
+                for actuator, job in order.owned.items():
+                    if self.pending.get(actuator) is job:
+                        del self.pending[actuator]
+                        self.record_check(job, "verification_finished", self.heartbeat.current(), outcome="cancelled")
+        if order is not None:
+            self.record_check(order.action, "suppression_queue_finished", self.heartbeat.current(),
+                              outcome="cancelled", reason=reason)
+
+    def prepare_suppression_action(self, order: SuppressionOrder, command: Command, frame: Snapshot) -> bool:
+        if self.ready(command, frame):
+            return True
+        pending = self.pending_value(command)
+        if pending == command.value:
+            order.prepared.add(command.name)
+            return False
+        if pending is not None or command.name in order.prepared:
+            raise PreparationBlocked(f"{command.name}={command.value:g} could not be verified or was superseded")
+        order.prepared.add(command.name)
+        request = self.internal_request(command, command.value)
+        try:
+            response = self.independent(command, request)
+        except (OSError, HTTPException):
+            # independent already registered the ambiguous write for reconciliation.
+            return False
+        finally:
+            with self.pending_lock:
+                job = self.pending.get(command.name)
+                if job is not None and job.request is request:
+                    order.owned[command.name] = job
+        if response_payload(response).get("status") not in {"applied", "no_change"}:
+            raise PreparationBlocked(f"controller refused prerequisite {command.name}")
+        return False
+
+    def water_isolated(self, rack: int, frame: Snapshot) -> bool:
+        breaker = rack_command(rack, POWER_CUT, 1)
+        power = self.view(rack, frame).sensors.get("power")
+        if not self.ready(breaker, frame) or power is None:
+            return False
+        workload = RackConditions(rack, frame, self.heartbeat.capabilities).physics.get("workload")
+        load = (workload if _is_number(workload) and 0 <= workload <= 12 else 12) + 1.2
+        effective = frame.actuators["details"][breaker.name]["effective"]
+        delay, ramp, _ = actuator_model(SPRINKLER, self.profile)
+        ramp_ticks = 1 if ramp == 1 else math.ceil(math.log(0.5) / math.log1p(-ramp))
+        wear_multiplier = {"harsh": 1.8, "conservative": 0.6}.get(self.profile, 1.0)
+        wear = load * BREAKER_WEAR_PER_TICK * wear_multiplier * (1 + delay + ramp_ticks)
+        return max(power, load * (1 - effective)) + wear < ENERGISED_KW
+
+    def consecutive(self, frame: Snapshot, predicate: Callable[[Snapshot], bool]) -> bool:
+        frames = self.heartbeat.frames()
+        return (len(frames) >= 2 and frames[-1].tick == frame.tick and frames[-2].tick == frame.tick - 1
+                and predicate(frames[-2]) and predicate(frame))
+
+    def water_prepared(self, order: SuppressionOrder, frame: Snapshot) -> bool:
+        rack = order.action.command.rack
+        breaker = rack_command(rack, POWER_CUT, 1)
+        if not self.ready(breaker, frame) and not self.can_cut_power(rack, frame):
+            if self.view(rack, frame).sensors.get("proximity") is None:
+                raise PreparationBlocked("power cut requires known presence")
+            self.prepare_suppression_action(order, rack_command(rack, EVAC_LIGHT, 1), frame)
+            return False
+        if not self.prepare_suppression_action(order, breaker, frame):
+            return False
+        if order.isolation_until is None:
+            order.isolation_until = monotonic() + POWER_SETTLE_TICKS * self.heartbeat.interval
+        if self.consecutive(frame, lambda sample: self.water_isolated(rack, sample)):
+            return True
+        if monotonic() >= order.isolation_until:
+            raise PreparationBlocked("power isolation with shutdown reserve could not be verified")
+        return False
+
+    def gas_prepared(self, order: SuppressionOrder, frame: Snapshot) -> bool:
+        rack = order.action.command.rack
+        for kind, value in ((DOOR_LOCK, 0), (ALARM, 1), (EVAC_LIGHT, 1)):
+            if not self.prepare_suppression_action(order, rack_command(rack, kind, value), frame):
+                return False
+        if not self.consecutive(frame, lambda sample: self.gas_area_empty(rack, sample)):
+            return False
+        return self.prepare_suppression_action(order, rack_command(rack, EXHAUST, 0), frame)
+
+    def gas_area_empty(self, rack: int, frame: Snapshot) -> bool:
+        return self.rack_empty(rack, frame) and self.gas_neighbour_problem(rack, frame) is None
+
+    def check_suppression_orders(self) -> None:
+        with self.pending_lock:
+            orders = tuple(self.suppression_orders.values())
+        for order in orders:
+            job = order.action
+            command = job.command
+            lock = self.rack_locks[command.rack]
+            if not lock.acquire(blocking=False):
+                continue
+            exchange = http_exchange.set(job.http_sequence)
+            try:
+                if self.suppression_orders.get(command.name) is not order:
+                    continue
+                if monotonic() >= order.deadline:
+                    raise PreparationBlocked("safety prerequisites did not verify before the deadline")
+                frame = self.heartbeat.current()
+                if frame is None:
+                    continue
+                if problem := self.suppression_problem(command, frame):
+                    raise PreparationBlocked(problem)
+                prepare = self.water_prepared if command.kind == SPRINKLER else self.gas_prepared
+                if prepare(order, frame):
+                    self.dispatch_suppression(order)
+            except PreparationBlocked as exc:
+                self.cancel_suppression(command.rack, command.kind, str(exc))
+            finally:
+                http_exchange.reset(exchange)
+                lock.release()
+
+    def dispatch_suppression(self, order: SuppressionOrder) -> None:
+        job = order.action
+        command, rack = job.command, job.command.rack
+        if command.kind == SPRINKLER:
+            guard = lambda sample: self.water_isolated(rack, sample)
+            loss = "power isolation or shutdown reserve was lost"
+        else:
+            guard = lambda sample: self.gas_ready(rack, sample)
+            loss = "the gas prerequisites were lost"
+        with self.suppression_locks[command.name]:
+            frame = self.heartbeat.current()
+            if frame is None or self.opposite_pending(command):
+                return
+            if problem := self.suppression_problem(command, frame):
+                raise PreparationBlocked(problem)
+            confirmed = guard if command.kind == SPRINKLER else lambda sample: self.gas_area_empty(rack, sample)
+            if not guard(frame) or not self.consecutive(frame, confirmed):
+                return
+            if monotonic() >= order.deadline:
+                raise PreparationBlocked("safety prerequisites did not verify before the deadline")
+            state = RackConditions(rack, frame, self.heartbeat.capabilities)
+            watch = SuppressionWatch(command, guard, loss, http_sequence=job.http_sequence, activation=job,
+                                     gas_before=state.physics.get("agent_inventory") if command.kind == GAS_PUMP else None)
+            # Track even an ambiguous controller write from the moment of dispatch.
+            with self.pending_lock:
+                del self.suppression_orders[command.name]
+                self.suppression_watches[command.name] = watch
+            self.start_check(job, frame, send=True, deadline=order.deadline)
+            self.record_check(job, "suppression_queue_finished", frame,
+                              outcome="dispatched" if self.can_verify(job) else "controller_refused")
+            if not self.can_verify(job):
+                with self.pending_lock:
+                    del self.suppression_watches[command.name]
 
     def start_suppression_stop(self, watch: SuppressionWatch, frame: Snapshot | None, reason: str) -> None:
         on = watch.command
         off = rack_command(on.rack, on.kind, 0)
+        if watch.activation is not None:
+            self.record_check(watch.activation, "verification_finished", frame, outcome="stopped")
+            watch.activation = None
         with self.pending_lock:
             pending = self.pending.pop(off.name, None)
         if pending is None:
@@ -1321,14 +1408,40 @@ class Gateway:
             if watch is not None and watch.stop is not None and not watch.stop_failed:
                 return json_response({"status": "no_change", "name": command.name, "requested": command.requested,
                                       "reason": "a safety stop is already awaiting physical confirmation"})
-            response = self.independent(command, request)
-            if watch is not None and watch.stop_failed:
-                with self.pending_lock:
-                    pending = self.pending.pop(command.name, None)
-                if pending is not None:
-                    watch.stop = pending
-                    watch.stop_failed = False
-            return response
+            if watch is None:
+                return self.independent(command, request)
+            frame = self.heartbeat.current()
+            if watch.activation is not None:
+                self.record_check(watch.activation, "verification_finished", frame, outcome="superseded")
+                watch.activation = None
+            watch.stop = PendingAction(command, request)
+            watch.stop_failed = False
+            self.start_check(watch.stop, frame, send=True)
+            if watch.stop.transport_error is not None:
+                raise watch.stop.transport_error
+            return watch.stop.response
+
+    def check_suppression_effect(self, watch: SuppressionWatch, frame: Snapshot) -> None:
+        command = watch.command
+        state = RackConditions(command.rack, frame, self.heartbeat.capabilities)
+        if watch.activation is not None:
+            job = watch.activation
+            effect = None
+            if command.kind == GAS_PUMP:
+                effect = lambda sample: self.gas_discharged(watch, sample)
+            result = self.advance(job, frame, effect=effect, resend_allowed=False)
+            if result is not None:
+                watch.activation = None
+                if not result:
+                    self.start_suppression_stop(watch, frame, f"{command.kind} effect could not be verified")
+        elif command.kind == GAS_PUMP and state.physics.get("agent_inventory") == 0 and state.physics.get("discharge") == 0:
+            self.start_suppression_stop(watch, frame, "gas inventory exhausted")
+
+    def gas_discharged(self, watch: SuppressionWatch, frame: Snapshot) -> bool:
+        physics = RackConditions(watch.command.rack, frame, self.heartbeat.capabilities).physics
+        inventory, discharge = physics.get("agent_inventory"), physics.get("discharge")
+        return ((watch.gas_before is not None and below(inventory, watch.gas_before))
+                or (_is_number(discharge) and discharge > 0))
 
     def check_suppressions(self) -> None:
         with self.pending_lock:
@@ -1343,6 +1456,8 @@ class Gateway:
                 frame = self.heartbeat.current()
                 stop = watch.stop
                 if self.off_confirmed(on.rack, on.kind, frame) and (stop is None or frame.observed_at >= stop.sent_at):
+                    if watch.activation is not None:
+                        self.record_check(watch.activation, "verification_finished", frame, outcome="still_off")
                     if stop is not None:
                         if not watch.stop_failed:
                             self.record_check(stop, "verification_finished", frame, outcome="verified")
@@ -1353,13 +1468,26 @@ class Gateway:
                 elif stop is None and (frame is None or not watch.guard(frame)):
                     reason = "no fresh plant snapshot" if frame is None else watch.loss
                     self.start_suppression_stop(watch, frame, reason)
-                elif stop is not None and not watch.stop_failed and frame is not None:
-                    # With no snapshot, keep watching instead of expiring the stop before it can be checked.
-                    if self.advance(stop, frame) is False:
-                        watch.stop_failed = True
-                        logger.warning("Safety stop for %s could not be physically confirmed", on.name)
+                elif frame is not None and stop is None:
+                    self.check_suppression_effect(watch, frame)
+                elif frame is not None:
+                    self.check_suppression_stop(watch, stop, frame)
             finally:
                 lock.release()
+
+    def check_suppression_stop(self, watch: SuppressionWatch, stop: PendingAction, frame: Snapshot) -> None:
+        if not watch.stop_failed:
+            if self.advance(stop, frame) is False:
+                watch.stop_failed = True
+                watch.retry_at_tick = frame.tick + STOP_RETRY_TICKS
+                logger.warning("Safety stop for %s could not be physically confirmed", stop.command.name)
+            return
+        state = frame.actuators["details"].get(stop.command.name, {})
+        if frame.tick >= watch.retry_at_tick and state.get("commanded") == 1:
+            stop.requeues = 0
+            watch.stop_failed = False
+            self.record_check(stop, "suppression_stop_resumed", frame)
+            self.start_check(stop, frame, send=True)
 
     def internal_request(self, command: Command, value: float) -> Request:
         return Request("POST", f"/actuator/{command.name}/command",
@@ -1435,7 +1563,11 @@ def open_gateway(*, datacenter: tuple[str, int], token: str, tick_hz: float, tim
             with gateway.pending_lock:
                 for job in gateway.pending.values():
                     gateway.record_check(job, "verification_finished", None, outcome="episode_ended")
+                for order in gateway.suppression_orders.values():
+                    gateway.record_check(order.action, "suppression_queue_finished", None, outcome="episode_ended")
                 for watch in gateway.suppression_watches.values():
+                    if watch.activation is not None:
+                        gateway.record_check(watch.activation, "verification_finished", None, outcome="episode_ended")
                     if watch.stop is not None and not watch.stop_failed:
                         gateway.record_check(watch.stop, "verification_finished", None, outcome="episode_ended")
 

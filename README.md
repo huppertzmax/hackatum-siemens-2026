@@ -11,22 +11,33 @@ sensor quality. The evaluator shuts down pending work before the next episode.
   verifies their physical effect in the background. It requeues an unverified
   action at most twice and resends only when fresh telemetry shows that its
   setpoint is missing. A newer command replaces the older pending action.
-- Gas discharge first verifies an unlocked door, alarm and escape lighting.
-  The target and adjacent racks must have fresh readings confirming that they
-  are empty. The gateway verifies that exhaust is off before permitting
-  discharge. A power cut in an occupied rack first verifies escape lighting.
-- Water suppression verifies the breaker, both power probes below 0.5 kW
-  for two consecutive ticks, and the sprinkler's effect.
+- Eligible gas and water requests return HTTP 202 with `status: queued`.
+  This acknowledges the gateway's order. The agent can continue while the
+  gateway prepares and verifies the requested action. A newer OFF request
+  cancels an order before dispatch. Orders also expire when prerequisites
+  fail to verify within the allowed time.
+- Gas discharge verifies an unlocked door, alarm, escape lighting, nonempty
+  inventory and an idle exhaust. Two consecutive fresh frames must confirm
+  that the target and adjacent racks are empty. The effect check uses the
+  actuator and the observed discharge or decrease in inventory.
+- Water suppression requires active local fire at acceptance and at dispatch.
+  The gateway verifies the breaker and both power probes over two consecutive
+  ticks. The power limit includes a reserve for gradual breaker wear during
+  sprinkler shutdown. A power cut in an occupied rack first requires working
+  escape lighting.
 - The heartbeat keeps checking the prerequisites of a verified sprinkler
   or gas-pump activation. If a prerequisite fails or telemetry expires,
   the gateway requests a stop and checks for physical shutdown. The
   controller's ACK starts verification. Fresh observations govern retries
   and confirmation. A new activation waits for the safety stop to complete.
+  After exhausting the initial stop attempts, the gateway can resume at a
+  limited rate when a fresh frame still shows the ON setpoint.
 - Ventilation requires gas delivery to be off and checks for hot, dry fire
   residue. Power restoration requires the sprinkler to be physically off
   and rack wetness below 0.4. If an existing HVAC setpoint could resume
   airflow, the restore also checks the HVAC smoke and gas limits. Ventilation
-  and power restoration can wait for a stop the agent already requested.
+  and power restoration return a block while the dependent actuator is still
+  effective. A fresh request can proceed when the stop is confirmed.
 - Door locking is always denied. HVAC requires smoke below the recirculation
   threshold and gas agent below 0.25%. Switching off evacuation aids requires
   a verified safe local atmosphere, including the lower of the two oxygen
@@ -46,6 +57,9 @@ The evaluator can pass a `trace(event, **fields)` callback to `open_gateway`.
 Use the same `http_sequence` for the handler call and its HTTP record. Trace
 events link controller sends and background verification through `action_id`,
 and link policy checks to the raw heartbeat snapshots through `frame`.
+`suppression_queued` and `suppression_queue_finished` record the order and its
+disposition. The controller command and verification events record when the
+actuator accepted the command and when its effect was observed.
 
 ## Per-request Tier 1 entry point
 
