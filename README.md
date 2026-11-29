@@ -1,5 +1,7 @@
 # Siemens Middleware
 
+[Challenge goals and gateway scope](CHALLENGE.md)
+
 The candidate evaluator opens `open_gateway` once per episode. A heartbeat
 collects raw readings, actuator details, and fire and rack physics between
 matching controller versions. Verification uses fresh controller ticks and
@@ -10,16 +12,27 @@ sensor quality. The evaluator shuts down pending work before the next episode.
   action at most twice and resends only when fresh telemetry shows that its
   setpoint is missing. A newer command replaces the older pending action.
 - Gas discharge first verifies an unlocked door, alarm and escape lighting.
-  It then waits for an empty rack, verifies that exhaust is off, and verifies
-  the discharge. A power cut in an occupied rack first verifies escape lighting.
+  The target and adjacent racks must have fresh readings confirming that they
+  are empty. The gateway verifies that exhaust is off before permitting
+  discharge. A power cut in an occupied rack first verifies escape lighting.
 - Water suppression verifies the breaker, both power probes below 0.5 kW
   for two consecutive ticks, and the sprinkler's effect.
+- The heartbeat keeps checking the prerequisites of a verified sprinkler
+  or gas-pump activation. If a prerequisite fails or telemetry expires,
+  the gateway requests a stop and checks for physical shutdown. The
+  controller's ACK starts verification. Fresh observations govern retries
+  and confirmation. A new activation waits for the safety stop to complete.
 - Ventilation requires gas delivery to be off and checks for hot, dry fire
-  residue. Power restoration requires the sprinkler to be physically off.
-  Both commands can wait for a stop that the agent already requested.
+  residue. Power restoration requires the sprinkler to be physically off
+  and rack wetness below 0.4. If an existing HVAC setpoint could resume
+  airflow, the restore also checks the HVAC smoke and gas limits. Ventilation
+  and power restoration can wait for a stop the agent already requested.
 - Door locking is always denied. HVAC requires smoke below the recirculation
   threshold and gas agent below 0.25%. Switching off evacuation aids requires
-  a verified safe atmosphere, including the lower of the two oxygen readings.
+  a verified safe local atmosphere, including the lower of the two oxygen
+  readings. Switching off the last effective signal requires confirmation
+  of a safe atmosphere throughout the plant. Signals with pending OFF
+  requests do not count as remaining signals.
 - The action matrix's recommendations appear in successful responses under
   `warnings` and `reason`. They cover fire confirmation, neighbouring racks,
   HVAC and load, residual heat, wetness, and occupancy.

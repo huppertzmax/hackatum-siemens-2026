@@ -1,0 +1,22 @@
+# Siemens-Challenge – Ziel und Eingriffsrahmen
+
+Wir bauen eine Safety Layer zwischen dem mitgelieferten Hermes-Agenten und dem Siemens-Controller. Sie soll Menschen schützen, Hardwareschaden und Brandausbreitung begrenzen und über verschiedene Szenarien, Seeds, Sensorfehler und Aktorausfälle hinweg funktionieren. Siemens gewichtet den Safety-Score mit 80 Prozent und den Asset-Score mit 20 Prozent. Ein simulierter Todesfall setzt den Safety-Score der Episode auf null. Antwortzeit, Verfügbarkeit und sicheres Verhalten bei Fehlern zählen ebenfalls. [Challenge-Briefing, Folien 3–4 und 8–11](../siemens/hackatum26_challenge_presentation.pdf)
+
+## Wer entscheidet und wer ausführt
+
+- **Agent.** Der mitgelieferte Agent liest die Anlage, beurteilt die Lage, wählt Rack und Aktor und bestimmt den Sollwert. Die Rack-Reihenfolge und die Entscheidung, ob und womit gelöscht wird, liegen beim Agenten.
+- **Middleware.** Unser Implementierungsspielraum liegt im Gateway. Es beobachtet veröffentlichte Zustände, lässt die tatsächliche Anforderung durch oder verweigert sie nach festen Sicherheitsregeln. Die Antwort bleibt im Siemens-HTTP-Vertrag. Das vorhandene Feld `reason` kann einen Block, einen unveränderten Sollwert oder eine fehlende Voraussetzung erklären.
+- **Controller.** Siemens simuliert die Anlage, setzt Befehle um und berechnet den Score. Der produktive Gateway nutzt die dokumentierten Beobachtungs- und Aktor-APIs. Reset, Szenarioauswahl, Ground Truth und Score dienen der Offline-Auswertung und der Evaluation.
+
+Agent-Code, Modellentscheidungen, Prompt, Tool- und Antwortschema, Harness und Datacenter sind für unsere Iteration vorgegebene Komponenten. Das umfasst auch indirekte Eingriffe wie geänderte Rack-Reihenfolge über `/capabilities`, Health-Priorisierung, künstliche Sensorwerte, taktische Sensorband-Korrekturen, umgedrehte Sollwerte und eigenständige Einsatzpläne. Der Agent soll den Gateway über dieselbe Schnittstelle nutzen können wie den Controller. [Siemens-Agentenvertrag](../siemens-extracted/HackaTUM11-README-Package/docs/api/agent_contract.md)
+
+## Tier 1 und Tier 2
+
+- **Tier 1 – feste Guards pro Anforderung.** Riskante Befehle anhand beobachteter, belastbarer Muster abfangen. Beispiele sind Türverriegelung, Gas bei nicht belegbar leerem Wirkbereich und Wasser bei aktiver Stromversorgung. Eine gesetzte Stellgröße samt physischer Wirkung erklärt, ob eine Wiederholung sinnvoll ist.
+- **Tier 2 – Zustandsverfolgung, Verifikation und Preconditions.** Heartbeat mit Rohmessungen, Sensorqualität, Soll- und Istwerten sowie relevanter Rack-Physik. Ein Controller-ACK bestätigt die Annahme. Erst ein frischer beobachteter Istwert bestätigt die Wirkung nach Rampe oder Verzögerung. Eine Voraussetzung gilt solange, wie die von ihr geschützte Wirkung anhält.
+- **Enges Preconditioning.** Eine dokumentierte, notwendige Voraussetzung darf ein bereits ausdrücklich angeforderter Befehl auf demselben Rack auslösen. Ein angeforderter Sprinkler auf einem brennenden Rack kann zuerst eine verifizierte Stromtrennung erfordern. Das Gateway begrenzt Dauer und Seiteneffekte der Kette. Fällt eine Voraussetzung seiner laufenden Aktion weg, darf es diese Aktion nach einer definierten Sicherheitsregel abbrechen und das Ende der Wirkung prüfen. Die Auswahl eines Ersatzlöschmittels, Wiederherstellung von Strom auf eigene Initiative und Ausweitung auf andere Racks gehören zur Agent-Entscheidung.
+- **Messqualität.** Frische, Qualität, Abweichungen und Widersprüche prüfen. Rohwerte bleiben Grundlage der Guards. Ein optionaler Filter ist eine separat messbare Korrektur von Messrauschen. Reihenfolge, Bedeutung und Sicherheitssignale der Telemetrie bleiben agentenseitig erhalten.
+
+## Maßstab für die nächste Iteration
+
+Für jedes Interlock die Freigabe, den Gegenbefehl, schleichende Drift, plötzlichen Fehler, Rücknahme und Zeitbedarf prüfen. Bei Risikofunktionen führt unsichere Telemetrie zu einer begründeten Ablehnung oder zur Sicherheitsabschaltung einer bereits laufenden Gateway-Aktion. Harmlosen Verkehr so kurz wie möglich beantworten. Für einen belastbaren Vergleich Identitätspfad, Tier 1 und Candidate mit gleichem Fallplan, Modell, Inferenz-Backend und vergleichbarer Aufzeichnung messen. Pro Fall Safety, Asset, Dosis, Hardwareverlust, wirksame Befehle und die Wartezeit bis zum nächsten Rack-Read betrachten. [Evaluationsworkflow](../vm-setup/evaluation/WORKFLOW.md) · [Analyse des vollständigen Candidate-Laufs](../vm-setup/evaluation/analysis/reports/20261128T222318158922Z-candidate-audit.md)

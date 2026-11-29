@@ -28,6 +28,7 @@ class PlantFixture:
         self.fire = "none"
         self.stored_temperature = 24.0
         self.wetness = 0.0
+        self.neighbour = None
         self.details = {
             f"rack1-{kind}": {"rack_id": 1, "actuator_type": kind, "commanded": 0,
                               "effective": 0, "health": 1, "faulted": False}
@@ -59,7 +60,8 @@ class PlantFixture:
             return json_response({"status": "applied", "name": name, "value": value,
                                   "effective_value": 0, "pending_delay_steps": delay})
         if request.target == "/capabilities":
-            return json_response({"racks": [1], "actuator_types": {state["actuator_type"]: {} for state in self.details.values()}})
+            return json_response({"racks": [1] if self.neighbour is None else [1, 2],
+                                  "actuator_types": {state["actuator_type"]: {} for state in self.details.values()}})
         if request.target == "/actuators":
             return json_response({"details": self.details})
         if request.target == "/simulation/state":
@@ -76,6 +78,13 @@ class PlantFixture:
                 good = (self.tick, name) not in self.stale
                 quality[name] = {"status": "good" if good else "stale",
                                  "sample_tick": self.tick if good else self.tick - 1}
+        if self.neighbour is not None:
+            for name, value in tuple(readings.items()):
+                other = name.replace("rack1-", "rack2-", 1)
+                kind = name.rsplit("-", 1)[-1]
+                if self.neighbour.get(kind, value) is not None:
+                    readings[other] = self.neighbour.get(kind, value)
+                    quality[other] = {"status": "good", "sample_tick": self.tick}
         return json_response({"readings": readings, "quality": quality, "version": self.version,
                               "timestamp": str(self.tick), "merkle_root": "upstream-merkle-root"})
 
@@ -180,6 +189,149 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertIn("power isolation was lost", result["reason"])
         self.assertEqual(self.plant.posts[-1], (5, "rack1-sprinkler", 0))
+
+    def test_breaker_drift_after_sprinkler_verification_stops_water_before_restore(self):
+        events = []
+        self.gateway.trace = lambda event, **data: events.append((event, data))
+        self.assertTrue(self.command("sprinkler", http_sequence=12)["verified"])
+        self.plant.power = lambda _: (0.2, 0.51)
+        self.tick()
+        # An unrelated, blocking request can hold the rack lock during the safety stop.
+        with self.gateway.rack_locks[1]:
+            self.gateway.check_suppressions()
+        self.assertEqual(self.plant.posts[-1], (self.plant.tick, "rack1-sprinkler", 0))
+        self.assertEqual(self.plant.details["rack1-power_breaker"]["commanded"], 1)
+        self.assertEqual(self.plant.details["rack1-sprinkler"]["effective"], 1)
+        self.assertEqual(self.command("sprinkler")["status"], "blocked")
+        self.assertEqual(self.command("power_breaker", 0)["status"], "blocked")
+        for _ in range(3):
+            self.tick()
+            self.gateway.check_suppressions()
+        self.assertNotIn("rack1-sprinkler", self.gateway.suppression_watches)
+        confirmed, = [row for event, row in events if event == "suppression_stop_confirmed"]
+        self.assertEqual(confirmed["activation_http_sequence"], 12)
+        self.assertEqual(self.command("power_breaker", 0)["status"], "applied")
+        self.assertEqual([value for _, name, value in self.plant.posts if name == "rack1-sprinkler"], [1, 0])
+
+    def test_missing_telemetry_requests_a_stop_and_waits_for_physical_confirmation(self):
+        self.assertTrue(self.command("sprinkler")["verified"])
+        self.heartbeat.last_tick_at -= 3 * self.heartbeat.interval
+        self.plant.drop_ack.add("rack1-sprinkler")
+        self.gateway.check_suppressions()
+        self.assertEqual(self.plant.posts[-1], (self.plant.tick, "rack1-sprinkler", 0))
+        self.gateway.check_suppressions()
+        self.assertIn("rack1-sprinkler", self.gateway.suppression_watches)
+        self.assertEqual(self.command("power_breaker", 0)["status"], "blocked")
+        for _ in range(3):
+            self.tick()
+            self.gateway.check_suppressions()
+        self.assertNotIn("rack1-sprinkler", self.gateway.suppression_watches)
+        self.assertEqual([value for _, name, value in self.plant.posts if name == "rack1-sprinkler"], [1, 0])
+
+    def test_safety_stop_retries_when_fresh_telemetry_still_shows_water_on(self):
+        self.assertTrue(self.command("sprinkler")["verified"])
+        self.plant.ignored.add("rack1-sprinkler")
+        self.plant.power = lambda _: (0.7, 0.7)
+        self.tick()
+        self.gateway.check_suppressions()
+        self.plant.ignored.clear()
+        for _ in range(12):
+            self.tick()
+            self.gateway.check_suppressions()
+        self.assertEqual([value for _, name, value in self.plant.posts if name == "rack1-sprinkler"], [1, 0, 0])
+        self.assertNotIn("rack1-sprinkler", self.gateway.suppression_watches)
+
+    def test_safety_stop_uses_an_existing_off_command(self):
+        self.assertTrue(self.command("sprinkler")["verified"])
+        off_at = self.plant.tick
+        self.assertEqual(self.command("sprinkler", 0)["status"], "applied")
+        self.plant.power = lambda _: (0.8, 0.8)
+        self.tick()
+        self.gateway.check_suppressions()
+        self.assertEqual(self.command("sprinkler", 0)["status"], "no_change")
+        self.assertEqual([value for _, name, value in self.plant.posts if name == "rack1-sprinkler"], [1, 0])
+        self.assertEqual(self.command("power_breaker", 0)["status"], "applied")
+        self.assertEqual(self.plant.posts[-1], (off_at + 3, "rack1-power_breaker", 0))
+
+    def test_missing_breaker_details_do_not_bypass_restore_interlock(self):
+        self.assertTrue(self.command("sprinkler")["verified"])
+        self.plant.details.pop("rack1-power_breaker")
+        self.plant.targets.pop("rack1-power_breaker")
+        self.tick()
+        self.assertEqual(self.command("power_breaker", 0)["status"], "blocked")
+        self.gateway.check_suppressions()
+        self.assertEqual(self.plant.posts[-1], (self.plant.tick, "rack1-sprinkler", 0))
+
+    def test_gas_stops_when_the_rack_becomes_occupied_after_verification(self):
+        self.assertTrue(self.command("gas_pump")["verified"])
+        self.plant.presence = 0.6
+        self.tick()
+        self.gateway.check_suppressions()
+        self.assertEqual(self.plant.posts[-1], (self.plant.tick, "rack1-gas_pump", 0))
+        self.assertEqual(self.command("exhaust_fan")["status"], "blocked")
+        self.tick()
+        self.gateway.check_suppressions()
+        self.assertNotIn("rack1-gas_pump", self.gateway.suppression_watches)
+        self.assertEqual(self.command("exhaust_fan")["status"], "applied")
+
+    def test_gas_blocks_before_preconditioning_when_neighbour_is_occupied_or_unknown(self):
+        self.heartbeat.capabilities["racks"] = [1, 2]
+        for proximity in (0.7, None):
+            with self.subTest(proximity=proximity):
+                self.plant.neighbour = {"proximity": proximity}
+                self.tick()
+                self.assertIn("neighbouring rack 2", self.command("gas_pump")["reason"])
+                self.assertEqual(self.plant.posts, [])
+
+    def test_gas_stops_when_neighbour_becomes_occupied_after_verification(self):
+        self.plant.neighbour = {"proximity": 0}
+        self.heartbeat.capabilities["racks"] = [1, 2]
+        self.tick()
+        self.assertTrue(self.command("gas_pump")["verified"])
+        self.plant.neighbour["proximity"] = 0.6
+        self.tick()
+        self.gateway.check_suppressions()
+        self.assertEqual(self.plant.posts[-1], (self.plant.tick, "rack1-gas_pump", 0))
+        self.assertTrue(all(name.startswith("rack1-") for _, name, _ in self.plant.posts))
+
+    def test_power_restore_requires_dry_rack_after_verified_water_stop(self):
+        self.plant.details["rack1-power_breaker"].update(commanded=1, effective=1)
+        for wetness in (0.4, 0.5, None):
+            with self.subTest(wetness=wetness):
+                self.plant.wetness = wetness
+                self.tick()
+                self.assertIn("dry rack", self.command("power_breaker", 0)["reason"])
+        self.assertEqual(self.plant.posts, [])
+        self.plant.wetness = 0.399
+        self.tick()
+        self.assertEqual(self.command("power_breaker", 0)["status"], "applied")
+
+    def test_restore_rechecks_hvac_policy_before_it_can_resume(self):
+        self.plant.details["rack1-power_breaker"].update(commanded=1, effective=1)
+        self.plant.details["rack1-hvac"].update(commanded=1, effective=1)
+        self.plant.smoke = 25
+        self.tick()
+        self.assertIn("resume HVAC", self.command("power_breaker", 0)["reason"])
+        self.assertEqual(self.plant.posts, [])
+        # An ACK for HVAC off alone does not establish that the fan has stopped.
+        self.assertEqual(self.command("hvac", 0)["status"], "applied")
+        self.assertIn("resume HVAC", self.command("power_breaker", 0)["reason"])
+        self.tick()
+        self.assertEqual(self.command("power_breaker", 0)["status"], "applied")
+
+    def test_last_egress_signal_stays_on_while_neighbour_has_an_unsafe_atmosphere(self):
+        self.plant.neighbour = {"gas_agent": 11}
+        self.heartbeat.capabilities["racks"] = [1, 2]
+        for kind in ("alarm", "evac_light"):
+            self.plant.details[f"rack1-{kind}"].update(commanded=1, effective=1)
+        self.tick()
+        self.assertEqual(self.command("alarm", 0)["status"], "applied")
+        # The cached alarm is still effective, but its OFF has already been sent.
+        self.assertIn("rack 2", self.command("evac_light", 0)["reason"])
+        self.assertEqual([name for _, name, _ in self.plant.posts], ["rack1-alarm"])
+        self.plant.neighbour["gas_agent"] = 0
+        self.tick()
+        self.assertEqual(self.command("evac_light", 0)["status"], "applied")
 
     def test_cached_breaker_on_cannot_hide_pending_restore(self):
         self.plant.details["rack1-power_breaker"].update(commanded=1, effective=1)
